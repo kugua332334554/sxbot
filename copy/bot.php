@@ -1955,11 +1955,11 @@ elseif ($callback_data === 'menu_user_management') {
 elseif (preg_match('/^ban_(\d+)$/', $callback_data, $matches)) {
         $target_user_id = (int)$matches[1];
         if ($conn && updateUserRole($conn, $target_user_id, 'ban')) {
-            answerCallbackQuery($callback_query_id, "用户 ID: {$target_user_id} 已被封禁！", true);
+            sendTelegramMessage($admin_id, "<tg-emoji emoji-id=\"5920090136627908485\">👑</tg-emoji> 用户 {$target_user_id} 已被封禁。", 'HTML');
             $ban_message = "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> <b>您已被管理员封禁。</b>\n\n您发送的消息将不会被转发给管理员。";
             sendTelegramMessage($target_user_id, $ban_message, 'HTML');
         } else {
-            answerCallbackQuery($callback_query_id, "操作失败！", true);
+            sendTelegramMessage($admin_id, "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 操作失败，可能用户不存在或数据库错误。")
         }
     }
 
