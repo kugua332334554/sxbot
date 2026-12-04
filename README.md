@@ -1,26 +1,16 @@
-# sxbot
-一个用PHP技术栈实现的TelegramBot，用于创建下级双向Bot。
+# sxBot
 
-# 效果展示
-<img width="1280" height="623" alt="image" src="https://github.com/user-attachments/assets/643f0dff-e70d-4f4e-82fe-b4ae4b08fb0e" />
-<img width="2022" height="1218" alt="image" src="https://github.com/user-attachments/assets/05521b4f-5e79-4a4b-939d-9a99f0325ff2" />
-<img width="2038" height="1030" alt="image" src="https://github.com/user-attachments/assets/d8e005d3-01af-4356-889d-bd85a7e1fbdf" />
+sxBot是一套基于PHP的telegram一主多子机器人系统，支持虚拟主机部署
 
-# 部署方式
+## 环境要求
 
-1.访问 你的域名/de.php 配置代码
+- PHP 8.2 或更高版本，推荐 8.2
+- mysql
 
-2.访问输出结果的链接
+## 快速部署
 
-3.删除de.php **必要**
-
-3.登录数据库找到user表对应数据将内容从user改为admin即可成为主bot管理员
-
-Tips:ads.txt为广告内容
-____________
-本项目为开源项目 转载请保留此条消息 谢谢 作者 Telegram @Ld_wp
-____________
-更新内容：增加快捷部署
-
-# Vision 
-v2026.2.18.16.07
+1. 将项目上传到站点目录
+2. 通过 HTTPS 访问 `de.php`，填写主机器人 Token、主域名、主机器人用户名、数据库信息和配置目录
+3. 在成功页面点击生成的 Webhook 注册链接，完成主机器人 Webhook 注册
+4. 在数据库中把主管理员账号的 `user.identity` 改为 `admin`
+5. 进入主机器人管理控制台，补全 OKPay 参数和客服/教程链接

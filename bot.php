@@ -875,13 +875,22 @@ function updateConfigFile($key, $value) {
         return false;
     }
 //直接写config文件
+    $file_content = file_get_contents($file_path);
+    if ($file_content === false) {
+        return false;
+    }
+
     $config_data = require $file_path;
     if (!is_array($config_data)) {
         return false;
     }
 
+    if (!preg_match('/^(.*?)return\s*(?:\[|array\()/s', $file_content, $matches)) {
+        return false;
+    }
+
     $config_data[$key] = trim($value);
-    $content = "<?php\n\n//fix: payment 0=old md5 sign, 1=OkpaySign hmac\nreturn " . var_export($config_data, true) . ";\n";
+    $content = $matches[1] . 'return ' . var_export($config_data, true) . ";\n";
 
     return file_put_contents($file_path, $content) !== false;
 }
