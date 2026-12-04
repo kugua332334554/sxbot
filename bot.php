@@ -1,5 +1,10 @@
 <?php
 
+if (PHP_VERSION_ID < 80200) {//判定是否小于82
+    http_response_code(403);//抛错误码
+    die('need php 82 or higher,now php version:' . PHP_VERSION);//输出错误
+}
+
 // 加密模块
 define('MY_SECRET_TOKEN', '你的密钥'); 
 $received_token = $_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '';
@@ -12,21 +17,29 @@ if ($received_token !== MY_SECRET_TOKEN) {
 // 代码头定义
 define('BOT_TOKEN', '你的TOKEN');
 define('MAIN_BOT_DOMAIN', '你的根域名');
-define('DB_HOST', 'localhost');
-define('DB_USER', '数据库名');
-define('DB_PASS', '数据库密码');
-define('DB_NAME', '数据库名');
 define('USER_DATA_BASE_DIR', __DIR__ . '/userdata/');
 define('COPY_SOURCE_DIR', __DIR__ . '/copy/');
-define('CONFIG_FILE', __DIR__ . '/你的目录/config.txt');
+define('CONFIG_FILE', __DIR__ . '/你的目录/config.php');//change to php
+
+if (!is_file(CONFIG_FILE)) {
+    error_log("config file not found:(" . CONFIG_FILE);//日志
+    http_response_code(500);//500 code
+    die('config file not found:(');//todo:500可能看不见？
+}
+require_once CONFIG_FILE;
 require_once __DIR__ . '/OkayPay.php';
 
 // 建立数据库连接。
 function connectDB() {
-    $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    try {
+        $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    } catch (mysqli_sql_exception $e) {//抓错
+        error_log("db failed:" . $e->getMessage());
+        return null;//回Null
+    }
     if ($conn->connect_error) {
         error_log("Database Connection Failed: " . $conn->connect_error);
-        return null; 
+        return null;
     }
     $conn->set_charset('utf8mb4');
     return $conn;
@@ -61,22 +74,28 @@ function recursiveCopy($source, $dest) {
     return true;
 }
 
-// 错误日志
-function custom_error_log($message) {
-    $log_file = 'err.log'; 
-    $timestamp = date("[Y-m-d H:i:s]");
-    $log_message = $timestamp . " " . $message . PHP_EOL;
-    file_put_contents($log_file, $log_message, FILE_APPEND);
+//安全转义
+function safeBotTableName($name) {
+    if (!is_string($name) || !preg_match('/^[A-Za-z0-9_]{5,32}$/', $name)) {
+        return null;
+    }
+    return '`' . $name . '`';
 }
 
 // 新建新机器人
 function createNewBotTable($newTableName, $adminUserId) {
+    $safeTableName = safeBotTableName($newTableName);//过新函数
+    if ($safeTableName === null) {
+        error_log("invalid bot username!");//打印错误
+        return false;//回false
+    }
+
     $conn = connectDB();
     if (!$conn) {
         error_log("Database connection failed for table creation.");
         return false;
     }
-    $safeTableName = '`' . $conn->real_escape_string($newTableName) . '`';
+    //table name
     $safeAdminId = (int)$adminUserId;
     $conn->begin_transaction();
     $sql_create = "CREATE TABLE {$safeTableName} (
@@ -765,7 +784,7 @@ function convertMessageToHtml($message) {
     $text = $message['text'] ?? '';
     if (empty($text)) return '';
     // 基本转义
-    $text = htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+    $text = htmlspecialchars($text, ENT_NOQUOTES, 'UTF-8');//换为noqu
     // 检查是否有实体
     if (!isset($message['entities'])) {
         return $text;
@@ -848,45 +867,23 @@ function recordBotToken($owner_id, $token, $bot_username, $secret_token) {
     $conn->close();
     return $result;
 }
-// 更新 config 文件中的配置项。
+// 更新 config.php 文件中的配置项。
 function updateConfigFile($key, $value) {
     $file_path = CONFIG_FILE;
-    // 检查文件是否存在且可写
     if (!file_exists($file_path) || !is_writable($file_path)) {
         error_log("Config file not found or not writable: " . $file_path);
         return false;
     }
-
-    $lines = file($file_path, FILE_IGNORE_NEW_LINES);
-    $new_lines = [];
-    $found = false;
-    $value = trim($value); // 清理新值
-
-    foreach ($lines as $line) {
-        // 清理行尾可能的注释和值
-        $clean_line = trim(explode('#', $line, 2)[0]); 
-        
-        if (strpos($clean_line, '=') !== false) {
-            list($k, $v) = explode('=', $clean_line, 2);
-            $k = trim($k);
-            if ($k === $key) {
-                // 替换找到的键值
-                $new_lines[] = $key . '=' . $value;
-                $found = true;
-                continue;
-            }
-        }
-        $new_lines[] = $line;
+//直接写config文件
+    $config_data = require $file_path;
+    if (!is_array($config_data)) {
+        return false;
     }
 
-    // 如果未找到该键，则在文件末尾添加
-    if (!$found) {
-        // 在文件末尾添加一个空行和新的键值对
-        $new_lines[] = "\n" . $key . '=' . $value;
-    }
-    // 将新内容写回文件
-    $result = file_put_contents($file_path, implode("\n", $new_lines));
-    return $result !== false;
+    $config_data[$key] = trim($value);
+    $content = "<?php\n\n//fix: payment 0=old md5 sign, 1=OkpaySign hmac\nreturn " . var_export($config_data, true) . ";\n";
+
+    return file_put_contents($file_path, $content) !== false;
 }
 
 // 从 token 表中获取特定 bot_username 的所有信息。
@@ -912,6 +909,30 @@ function getBotInfoByUsername($username) {
     $stmt->close();
     $conn->close();
     return $bot_info;
+}
+
+//所有者函数验证
+function isBotOwnedBy($bot_username, $user_id) {
+    $conn = connectDB();
+    if (!$conn) {
+        return false;
+    }
+
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM `token` WHERE bot_username = ? AND owner_id = ?");
+    if (!$stmt) {
+        $conn->close();
+        return false;
+    }
+
+    $owner_id = (int)$user_id;
+    $stmt->bind_param("si", $bot_username, $owner_id);
+    $stmt->execute();
+    $stmt->bind_result($count);
+    $stmt->fetch();
+    $stmt->close();
+    $conn->close();
+
+    return $count > 0;//计数器大于0
 }
 
 // 发送续费/升级机器人选择菜单。
@@ -956,15 +977,26 @@ function sendUpgradeSelectionMenu($chat_id, $user_id, $message_id = null) {
 
 // 发送/编辑特定机器人的设置菜单。
 function sendBotSettingsMenu($chat_id, $user_id, $bot_username, $message_id) {
-    $bot_info = getBotInfoByUsername($bot_username);
-    
-    // 图标配置
     $icons = [
         'back'   => '5877629862306385808',
         'sync'   => '6007942490076745785',
         'delete' => '5879896690210639947',
         'up'     => '5956148757899776734'
     ];
+//鉴权
+    if (!isBotOwnedBy($bot_username, $user_id)) {
+        $keyboard = [[['text' => ' 返回我的机器人', 'callback_data' => 'my_bots', 'icon_custom_emoji_id' => $icons['back']]]];
+        sendTelegramApi('editMessageText', [
+            'chat_id'     => $chat_id,
+            'message_id'  => $message_id,
+            'text'        => "⛔️ 无权管理 @" . htmlspecialchars($bot_username, ENT_NOQUOTES, 'UTF-8') . "，该机器人不属于你。",
+            'reply_markup' => json_encode(['inline_keyboard' => $keyboard]),//inline qe
+            'parse_mode'  => 'HTML'
+        ]);
+        return;
+    }
+
+    $bot_info = getBotInfoByUsername($bot_username);
 
     if (!$bot_info) {
         $message = "<b><tg-emoji emoji-id=\"5870734657384877785\">❌</tg-emoji> 无法找到机器人 <code>@{$bot_username}</code> 的信息。</b>";
@@ -1012,30 +1044,21 @@ function sendBotSettingsMenu($chat_id, $user_id, $bot_username, $message_id) {
     }
 }
 
-// 从 config.txt 文件中读取配置链接。
+// 从 config.php 文件中读取配置链接。
 function getConfigLink($key) {
     if (!defined('CONFIG_FILE') || !file_exists(CONFIG_FILE)) {
         return '#';
     }
-    
-    $config_data = [];
-    $config_lines = file(CONFIG_FILE, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-    
-    foreach ($config_lines as $line) {
-        $line = trim($line);
-        if (empty($line) || strpos($line, '#') === 0) {
-            continue;
-        }
 
-        if (strpos($line, '=') !== false) {
-            list($k, $v) = explode('=', $line, 2);
-            // 移除值两端的空格或注释
-            $v = trim(explode('#', $v, 2)[0]);
-            $config_data[trim($k)] = $v;
-        }
+    $config_data = require CONFIG_FILE;
+    if (!is_array($config_data)) {
+        return '#';
     }
-    
-    return $config_data[$key] ?? '#';
+
+    $config_data = array_change_key_case($config_data, CASE_UPPER);
+    $key = strtoupper($key);//red key
+
+    return array_key_exists($key, $config_data) ? (string)$config_data[$key] : '#';
 }
 
 // 调用 Telegram Bot API
@@ -1084,11 +1107,14 @@ function deleteTokenRecord($bot_username) {
 
 // 从数据库中删除机器人对应的用户表
 function deleteBotUserTable($bot_username) {
+    $safeTableName = safeBotTableName($bot_username);//走sBUT
+    if ($safeTableName === null) {
+        return false;
+    }
+
     $conn = connectDB();
     if (!$conn) return false;
 
-    // 对表名进行安全处理，防止SQL注入
-    $safeTableName = '`' . $conn->real_escape_string($bot_username) . '`';
     $sql = "DROP TABLE IF EXISTS {$safeTableName}";
 
     if ($conn->query($sql) === TRUE) {
@@ -1244,7 +1270,8 @@ function sendUserProfileMenu($chat_id, $user_id, $message_id = null) {
     $profile = getUserProfile($user_id);
     
     if ($profile) {
-        $username_display = $profile['username'] ? "@{$profile['username']}" : "N/A";
+        //改html
+        $username_display = $profile['username'] ? "@" . htmlspecialchars((string)$profile['username'], ENT_NOQUOTES, 'UTF-8') : "N/A";
         // 格式化注册时间
         $registered_time = date('Y-m-d H:i:s', strtotime($profile['created_at']));
         $message = "<b><tg-emoji emoji-id=\"5920344347152224466\">👤</tg-emoji> 个人中心</b>\n\n";
@@ -1416,26 +1443,17 @@ function sendAdminUserManagementSubMenu($chat_id, $message_id) {
     ]);
 }
 
-function writeLog($message, $level = 'INFO') {
-    $timestamp = date('Y-m-d H:i:s');
-    $log_entry = "[$timestamp] [$level] $message\n";
-    file_put_contents('err.log', $log_entry, FILE_APPEND);
-}
-
 function sendAdminSettingsMenu($chat_id, $message_id) {
     $admins = getAdmins();
-    if ($admins === false) { 
-        writeLog("Failed to fetch admin list for chat ID: $chat_id.", 'ERROR');
+    if ($admins === false) {
         $admins = []; // 避免后续代码崩溃
-    } else {
-        writeLog("Successfully fetched " . count($admins) . " admins for settings menu.", 'INFO');
     }
     
     $admin_list = "<b><tg-emoji emoji-id=\"5807868868886009920\">👑</tg-emoji> 当前管理员列表:</b>\n\n";
 
     if (!empty($admins)) {
         foreach ($admins as $admin) {
-            $username_display = $admin['username'] ? " (@{$admin['username']})" : "";
+            $username_display = $admin['username'] ? " (@" . htmlspecialchars((string)$admin['username'], ENT_NOQUOTES, 'UTF-8') . ")" : "";
             $admin_list .= "• ID: <code>{$admin['user_id']}</code> {$username_display}\n"; 
         }
     }
@@ -1472,21 +1490,12 @@ function sendAdminSettingsMenu($chat_id, $message_id) {
         'parse_mode' => 'HTML'
     ];
 
-    writeLog("Menu parameters prepared for chat ID: $chat_id. Action: " . ($message_id ? "Edit" : "Send") . " Message.", 'INFO');
-    
     $api_method = $message_id ? 'editMessageText' : 'sendMessage';
     if ($message_id) {
         $params['message_id'] = $message_id;
     }
 
-    $response = sendTelegramApi($api_method, $params);
-
-    if (isset($response['ok']) && $response['ok'] === true) {
-        writeLog("Telegram API call SUCCESS: $api_method for chat ID: $chat_id.", 'INFO');
-    } else {
-        $error_desc = isset($response['description']) ? $response['description'] : 'Unknown API Error';
-        writeLog("Telegram API call FAILED: $api_method for chat ID: $chat_id. Error: $error_desc", 'ERROR');
-    }
+    sendTelegramApi($api_method, $params);
 }
 
 function handleCreateBotCommand($chat_id, $user_id) {
@@ -1565,7 +1574,7 @@ if ($identity === 'admin' && (strpos($text, '/gb ') === 0 || strpos($caption, '/
         });
 
         if (empty($emoji_entities)) {
-            return htmlspecialchars(mb_substr($raw_text, 4, null, 'UTF-8'), ENT_QUOTES, 'UTF-8');
+            return htmlspecialchars(mb_substr($raw_text, 4, null, 'UTF-8'), ENT_NOQUOTES, 'UTF-8');
         }
 
         usort($emoji_entities, function($a, $b) {
@@ -1584,7 +1593,7 @@ if ($identity === 'admin' && (strpos($text, '/gb ') === 0 || strpos($caption, '/
             $after_16 = substr($text_utf16, ($offset + $length) * 2);
 
             $target_8 = mb_convert_encoding($target_16, 'UTF-8', 'UTF-16BE');
-            $html_emoji = "<tg-emoji emoji-id=\"{$emoji_id}\">" . htmlspecialchars($target_8, ENT_QUOTES, 'UTF-8') . "</tg-emoji>";
+            $html_emoji = "<tg-emoji emoji-id=\"{$emoji_id}\">" . htmlspecialchars($target_8, ENT_NOQUOTES, 'UTF-8') . "</tg-emoji>";
             
             $text_utf16 = $before_16 . mb_convert_encoding($html_emoji, 'UTF-16BE', 'UTF-8') . $after_16;
         }
@@ -1715,13 +1724,15 @@ if ($identity === 'admin' && (strpos($text, '/gb ') === 0 || strpos($caption, '/
                     '__SUB_BOT_ADMIN_ID__',
                     '__SUB_BOT_USER_TABLE__',
                     'YOUR_SUB_BOT_TOKEN_HERE',
-                    '__YOUR_SECRET_TOKEN__' 
+                    '__YOUR_SECRET_TOKEN__',
+                    '__CONFIG_FILE__'//config file
                 ];
                 $replacements = [
                     $user_id,            // 管理员ID
                     $new_bot_username,   // Bot用户名
                     $token,              // Bot Token
-                    $secret_token        // 随机密钥
+                    $secret_token,       // 随机密钥
+                    CONFIG_FILE//config file
                 ];
                 // 执行替换
                 $new_content = str_replace($placeholders, $replacements, $file_content);
@@ -1748,8 +1759,6 @@ if ($identity === 'admin' && (strpos($text, '/gb ') === 0 || strpos($caption, '/
             'secret_token' => $secret_token
         ];
         
-        $full_api_request_url = $api_base_url . '?' . http_build_query($params); 
-
         $ch = curl_init();
         curl_setopt($ch, CURLOPT_URL, $api_base_url);
         curl_setopt($ch, CURLOPT_POST, true);
@@ -1763,23 +1772,16 @@ if ($identity === 'admin' && (strpos($text, '/gb ') === 0 || strpos($caption, '/
         curl_close($ch);
         
         $result = json_decode($response, true);
-        $log_file = __DIR__ . '/err.log';
-        $webhook_ok = true; 
+        $webhook_ok = true;
 
         if ($error || !$result || $result['ok'] !== true) {
-            $log_message = date('[Y-m-d H:i:s]') . " [WEBHOOK FAILED] Bot {$new_bot_username}.\n";
-            $log_message .= "  Full Request URL: {$full_api_request_url}\n"; 
-            $log_message .= "  cURL Error: " . ($error ?: 'N/A') . "\n";
-            $log_message .= "  HTTP Code: {$http_code}\n";
-            $log_message .= "  API Response: " . ($response ?: 'No response') . "\n";
-            @file_put_contents($log_file, $log_message, FILE_APPEND);
             $webhook_ok = false;
-        } 
+        }
         
         if (!$webhook_ok) {
             sendTelegramApi('sendMessage', [
                 'chat_id' => $chat_id, 
-                'text' => '<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 错误：设置 Webhook 失败，请联系管理员并检查 err.log。',
+                'text' => '<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 错误：设置 Webhook 失败，请联系管理员。',
                 'parse_mode' => 'HTML', 
             ]);
             setUserState($user_id, 'none'); 
@@ -1804,8 +1806,7 @@ if (!createNewBotTable($new_bot_username, $user_id)) {
         
 $admin_list = getAdmins();
 
-$creator_username = $message['from']['username'] ?? 'N/A';
-$creator_first_name = $message['from']['first_name'] ?? 'N/A';
+$creator_first_name = htmlspecialchars((string)($message['from']['first_name'] ?? 'N/A'), ENT_NOQUOTES, 'UTF-8');
 
 $admin_message = "<tg-emoji emoji-id=\"5985780596268339498\">🚨</tg-emoji> 新机器人克隆成功通知\n\n";
 $admin_message .= "<tg-emoji emoji-id=\"5920344347152224466\">👤</tg-emoji> 创建者名称: {$creator_first_name}\n";
@@ -2044,7 +2045,7 @@ return;
         return;
     }
 
-    $okaypay = new OkayPay($okpay_id, $okpay_token);
+    $okaypay = new OkayPay($okpay_id, $okpay_token, (int)getConfigLink('PAYMENT'));//验证选择
     $payload = [
         'amount' => $cost,
         'coin' => $coin,
@@ -2116,18 +2117,14 @@ return;
             'reply_markup' => json_encode(['inline_keyboard' => $keyboard]),
             'parse_mode' => 'HTML'
         ]);
-        
-        // 记录错误日志
-        $log_message = "[" . date('Y-m-d H:i:s') . "] ERROR: OkayPay order creation failed for @{$bot_username} (User: {$user_id}). Response: " . json_encode($response);
-        file_put_contents('err.log', $log_message . PHP_EOL, FILE_APPEND);
     }
-} elseif (strpos($data, 'check_payment:') === 0) { 
+} elseif (strpos($data, 'check_payment:') === 0) {
     list(, $order_id, $bot_username) = explode(':', $data);
 
     $okpay_id = getConfigLink('OKPAYID');
     $okpay_token = getConfigLink('OKPAYTOKEN');
 
-    $okaypay = new OkayPay($okpay_id, $okpay_token);
+    $okaypay = new OkayPay($okpay_id, $okpay_token, (int)getConfigLink('PAYMENT'));
     $response = $okaypay->checkTransferByTxid(['txid' => $order_id]);
 
     if (isset($response['data']['status']) && $response['data']['status'] == 1) {
@@ -2173,8 +2170,17 @@ return;
     $bot_username = substr($data, strlen('bot_settings:'));
     sendBotSettingsMenu($chat_id, $user_id, $bot_username, $message_id);
 } elseif (strpos($data, 'bot_action:') === 0) {
-    list(, $action, $bot_username) = explode(':', $data);
-    
+    list(, $action, $bot_username) = explode(':', $data, 3);
+//鉴权
+    if (!isBotOwnedBy($bot_username, $user_id)) {
+        sendTelegramApi('answerCallbackQuery', [
+            'callback_query_id' => $callback_query['id'],
+            'text'              => '⛔️ 无权操作该机器人',
+            'show_alert'        => true
+        ]);
+        return;
+    }
+
     switch ($action) {
         case 'sync':
             // 获取bot信息
@@ -2201,8 +2207,8 @@ return;
             // 文件内容替换
             if (file_exists(COPY_SOURCE_DIR . 'bot.php')) {
                 $content = file_get_contents(COPY_SOURCE_DIR . 'bot.php');
-                $placeholders = ['__SUB_BOT_ADMIN_ID__', '__SUB_BOT_USER_TABLE__', 'YOUR_SUB_BOT_TOKEN_HERE', '__YOUR_SECRET_TOKEN__'];
-                $replacements = [$user_id, $bot_username, $bot_token, $secret_token];
+                $placeholders = ['__SUB_BOT_ADMIN_ID__', '__SUB_BOT_USER_TABLE__', 'YOUR_SUB_BOT_TOKEN_HERE', '__YOUR_SECRET_TOKEN__', '__CONFIG_FILE__'];
+                $replacements = [$user_id, $bot_username, $bot_token, $secret_token, CONFIG_FILE];
                 
                 $new_content = str_replace($placeholders, $replacements, $content);
                 
@@ -2277,6 +2283,16 @@ return;
 // 删除机器人
 } elseif (strpos($data, 'bot_confirm_delete:') === 0) {
     $bot_username = substr($data, strlen('bot_confirm_delete:'));
+//鉴权
+    if (!isBotOwnedBy($bot_username, $user_id)) {
+        sendTelegramApi('answerCallbackQuery', [
+            'callback_query_id' => $callback_query['id'],
+            'text'              => '💠 无权删除该机器人',
+            'show_alert'        => true
+        ]);
+        return;
+    }
+
     $deleter_info = $callback_query['from'];
     $table_deleted = deleteBotUserTable($bot_username);
     $token_deleted = deleteTokenRecord($bot_username);
@@ -2304,13 +2320,13 @@ return;
             'parse_mode' => 'HTML'
         ]);
             $admins = getAdmins();
-            
+            //html safe func
             $deleter_name_raw = $deleter_info['first_name'] . (isset($deleter_info['last_name']) ? ' ' . $deleter_info['last_name'] : '');
-            $deleter_name_v1 = str_replace(['_', '*', '`', '['], ['\_', '\*', '\`', '\['], $deleter_name_raw);
-            
+            $deleter_name_v1 = htmlspecialchars((string)$deleter_name_raw, ENT_NOQUOTES, 'UTF-8');
+            //html safe func
             $deleter_username_display = "";
             if (isset($deleter_info['username'])) {
-                $deleter_username_v1 = str_replace(['_', '*', '`', '['], ['\_', '\*', '\`', '\['], $deleter_info['username']);
+                $deleter_username_v1 = htmlspecialchars((string)$deleter_info['username'], ENT_NOQUOTES, 'UTF-8');
                 $deleter_username_display = " (@" . $deleter_username_v1 . ")";
             }
 
@@ -2333,7 +2349,7 @@ return;
             if (!$table_deleted) $error_details[] = '删除数据表失败';
             if (!$token_deleted) $error_details[] = '删除Token记录失败';
             if (!$dir_deleted) $error_details[] = '删除文件目录失败';
-            $error_text = "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 删除机器人 @{$safe_bot_username_v1} 失败。\n\n原因: " . implode('，', $error_details) . "。\n\n请联系管理员检查日志并手动处理。";
+            $error_text = "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 删除机器人 @{$bot_username} 失败。\n\n原因: " . implode('，', $error_details) . "。\n\n请联系管理员检查日志并手动处理。";
             sendTelegramApi('editMessageText', [
                 'chat_id' => $chat_id,
                 'message_id' => $message_id,
@@ -2409,7 +2425,12 @@ return;
             $ch = curl_init();
             curl_setopt($ch, CURLOPT_URL, $update_script_url);
             curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, ['admin_id' => $chat_id]); // 传递管理员ID用于回传结果
+            $mass_timestamp = (string)time();
+            curl_setopt($ch, CURLOPT_POSTFIELDS, [
+                'admin_id'  => $chat_id,
+                'timestamp' => $mass_timestamp,//time stamp
+                'token'     => hash_hmac('sha256', $mass_timestamp, BOT_TOKEN)//加密的token
+            ]);
             curl_setopt($ch, CURLOPT_TIMEOUT_MS, 500); // 500毫秒超时
             curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
             curl_setopt($ch, CURLOPT_NOSIGNAL, 1);

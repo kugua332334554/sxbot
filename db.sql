@@ -30,6 +30,15 @@ CREATE TABLE `user` (
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
+CREATE TABLE `botjson` (
+  `bot_username` varchar(50) NOT NULL COMMENT 'username',
+  `config_json` longtext NOT NULL COMMENT 'json data',
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`bot_username`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
 ALTER TABLE `token`
   ADD PRIMARY KEY (`id`),
   ADD UNIQUE KEY `bot_token` (`bot_token`),

@@ -1,4 +1,10 @@
 <?php
+
+if (PHP_VERSION_ID < 80200) {//判定是否小于82
+    http_response_code(403);//抛错误码
+    die('need php 82 or higher,now php version:' . PHP_VERSION);//输出错误
+}
+
 // 验证合法性
 define('SECRET_TOKEN', '__YOUR_SECRET_TOKEN__');
 $received_token = $_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '';
@@ -13,81 +19,106 @@ if ($received_token !== SECRET_TOKEN) {
 define('SUB_BOT_ADMIN_ID', '__SUB_BOT_ADMIN_ID__');
 define('SUB_BOT_USER_TABLE', '__SUB_BOT_USER_TABLE__');
 define('BOT_USERNAME', '__SUB_BOT_USER_TABLE__');
-define('BOT_TOKEN', 'YOUR_SUB_BOT_TOKEN_HERE'); 
-define('DB_HOST', 'localhost');
-define('DB_USER', '数据库名');
-define('DB_PASS', '数据库密码');
-define('DB_NAME', '数据库名');
-define('CONFIG_FILE', __DIR__ . '/config.txt');
-define('ANNIU', __DIR__ . '/anniu.txt');   
-define('JIANPAN', __DIR__ . '/qidong.txt'); 
-define('GUANJIANCI', __DIR__ . '/guanjianci.txt'); 
-define('REMOTE_ADS_CONFIG_URL', '你的域名/ads.txt'); 
-define('BROADCAST_SCRIPT_URL', 'https://你的域名/broadcast.php');
+define('BOT_TOKEN', 'YOUR_SUB_BOT_TOKEN_HERE');
+define('CONFIG_FILE', '__CONFIG_FILE__');
+
+if (!is_file(CONFIG_FILE)) {
+    error_log("config file not found:(" . CONFIG_FILE);
+    http_response_code(500);
+    die('config file not found:(');//todo:500可能看不见？
+}
+require_once CONFIG_FILE;
+
+$request_host = $_SERVER['HTTP_HOST'] ?? '';
+if ($request_host === '' || !preg_match('/^[a-z0-9.-]+(?::\d+)?$/i', $request_host)) {
+    http_response_code(400);
+    die('Invalid host');
+}
+$request_base_url = 'https://' . $request_host;
+define('REMOTE_ADS_CONFIG_URL', $request_base_url . '/ads.txt');
+define('BROADCAST_SCRIPT_URL', $request_base_url . '/broadcast.php');
 $db_conn = null;
 
-function updateConfigValue($key, $new_value) {
-    if (!defined('CONFIG_FILE')) return false;
+function getBotConfig() {
+    $defaults = [
+        'startmessage' => '欢迎使用本机器人！通过此机器人与我互相发送消息',
+        'startimg'     => 'none',
+        'anniu'        => [],
+        'qidong'       => null,
+        'guanjianci'   => []
+    ];
 
-    $file_path = CONFIG_FILE;
-    $lines = file_exists($file_path) ? @file($file_path, FILE_IGNORE_NEW_LINES) : [];
-    $new_lines = [];
-    $updated = false;
+    $conn = getDbConnection();
+    if (!$conn) return $defaults;
 
-    $new_line_to_write = $key . "=" . $new_value;
+    $bot_username = SUB_BOT_USER_TABLE;
+    $stmt = $conn->prepare("SELECT config_json FROM `botjson` WHERE bot_username = ? LIMIT 1");
+    if (!$stmt) return $defaults;
 
-    foreach ($lines as $line) {
-        $trimmed_line = trim($line, " \t\n\r\0\x0B\xef\xbb\xbf");
-        
-        if (strpos($trimmed_line, $key . '=') === 0) {
-            $new_lines[] = $new_line_to_write;
-            $updated = true;
-        } else {
-            $new_lines[] = $line;
-        }
+    $stmt->bind_param("s", $bot_username);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $row = $result->fetch_assoc();
+    $stmt->close();
+
+    if (!$row) {
+        saveBotConfig($defaults);
+        return $defaults;
     }
 
-    if (!$updated) {
-        $new_lines[] = $new_line_to_write;
-    }
+    $decoded = json_decode($row['config_json'], true);
+    if (!is_array($decoded)) return $defaults;
 
-    $result = @file_put_contents($file_path, implode("\n", $new_lines));
-    return $result !== false;
+    return array_merge($defaults, $decoded);
 }
 
-// \n处理
+function saveBotConfig(array $config) {
+    $conn = getDbConnection();
+    if (!$conn) return false;
+
+    $json = json_encode($config, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false) return false;
+
+    $bot_username = SUB_BOT_USER_TABLE;
+    $stmt = $conn->prepare("INSERT INTO `botjson` (bot_username, config_json) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_json = VALUES(config_json)");
+    if (!$stmt) return false;
+
+    $stmt->bind_param("ss", $bot_username, $json);
+    $success = $stmt->execute();
+    $stmt->close();
+    return $success;
+}
+
+function updateConfigValue($key, $new_value) {
+    $config = getBotConfig();
+    $config[strtolower($key)] = $new_value;
+    return saveBotConfig($config);
+}
+
 function updateStartMessageInConfig($new_message) {
-    $encoded_message = str_replace("\n", "\\n", $new_message);
-    return updateConfigValue('STARTMESSAGE', $encoded_message);
+    return updateConfigValue('STARTMESSAGE', $new_message);
 }
 
 function updateStartImageInConfig($new_url) {
     return updateConfigValue('STARTIMG', $new_url);
 }
 
-/**
- * 写入按钮文件的内容。
- */
-function writeAnnniuFileContent($content) {
-    if (!defined('ANNIU')) return false;
-    $result = @file_put_contents(ANNIU, $content);
-    return $result !== false;
+function saveAnniuConfig(array $buttons) {
+    $config = getBotConfig();
+    $config['anniu'] = $buttons;
+    return saveBotConfig($config);
 }
 
-/**
- * 写入qid文件的内容。
- */
-function writeJianpanFileContent($content) {
-    if (!defined('JIANPAN')) return false;
-    $result = @file_put_contents(JIANPAN, $content);
-    return $result !== false;
+function saveQidongConfig(array $keyboard) {
+    $config = getBotConfig();
+    $config['qidong'] = $keyboard;
+    return saveBotConfig($config);
 }
 
-// 写入guanjianci—-replay文件的内容。
-function writeGuanjianciFileContent($content) {
-    if (!defined('GUANJIANCI')) return false;
-    $result = @file_put_contents(GUANJIANCI, $content);
-    return $result !== false;
+function saveGuanjianciConfig(array $configs) {
+    $config = getBotConfig();
+    $config['guanjianci'] = $configs;
+    return saveBotConfig($config);
 }
 
 function updateOrAddKeyword($keyword, $field, $value) {
@@ -100,20 +131,6 @@ function updateOrAddKeyword($keyword, $field, $value) {
             $found_key = $key;
             break;
         }
-    }
-    
-    if ($field === 'text' && !empty($value)) {
-        $value = stripslashes(htmlspecialchars_decode($value, ENT_QUOTES));
-        $value = preg_replace_callback('/(<tg-emoji[^>]*>)(.*?)(<\/tg-emoji>)/u', function($matches) {
-            $tag_open = $matches[1];
-            $inner_content = $matches[2];
-            $tag_close = $matches[3];
-            $emoji_pattern = '/[\x{1F300}-\x{1F9FF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}]/u';
-            preg_match_all($emoji_pattern, $inner_content, $emoji_matches);
-            $only_emojis = implode('', $emoji_matches[0]);
-            $other_text = str_replace($emoji_matches[0], '', $inner_content);
-            return $tag_open . $only_emojis . $tag_close . $other_text;
-        }, $value);
     }
     
     if ($found_key !== null) {
@@ -171,8 +188,7 @@ function deleteKeyword($keyword_to_delete) {
 
 // 将配置数组写入 JSON 文件
 function reconstructAndWriteGuanjianciFile($configs) {
-    $json_content = json_encode($configs, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
-    return writeGuanjianciFileContent($json_content);
+    return saveGuanjianciConfig($configs);//关键词config
 }
 
 
@@ -180,7 +196,12 @@ function getDbConnection() {
     global $db_conn;
     if ($db_conn !== null) return $db_conn;
 
-    @$db_conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    try {
+        $db_conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    } catch (mysqli_sql_exception $e) {
+        error_log("Database Connection Failed: " . $e->getMessage());
+        return null;
+    }
     if ($db_conn->connect_error) {
         return null;
     }
@@ -537,6 +558,20 @@ function parseKeywordButtonString($str) {
     return $btn;
 }
 
+function parseKeywordButtons($lines) {
+    $rows = [];
+    foreach ($lines as $line) {
+        $line = str_replace('｜', '|', (string)$line);
+        $row = [];
+        foreach (explode('|', $line) as $button_str) {
+            $btn = parseKeywordButtonString($button_str);
+            if ($btn) $row[] = $btn;
+        }
+        if (!empty($row)) $rows[] = $row;
+    }
+    return $rows;
+}
+
 /**
  * 获取所有用户ID 。
  */
@@ -561,38 +596,6 @@ function getAllUserIds($conn) {
     return $user_ids;
 }
 
-// 从文件路径获取配置值。
-function fetchConfigValueFromFile($file_path, $key) {
-    if (!file_exists($file_path) && !filter_var($file_path, FILTER_VALIDATE_URL)) {
-        return null;
-    }
-    
-    $content = @file_get_contents($file_path);
-    if ($content === false) return null;
-    
-    if (substr($content, 0, 3) === "\xef\xbb\xbf") {
-        $content = substr($content, 3);
-    }
-
-    $lines = explode("\n", $content);
-    $found_value = null;
-
-    foreach ($lines as $line) {
-        $line = rtrim($line);
-        if (empty($line) || strpos($line, '=') === false || strpos($line, '#') === 0) continue;
-
-        list($k, $v) = explode('=', $line, 2);
-        
-        $k = trim($k); 
-
-        if ($k === $key) {
-            $found_value = trim($v, " \t\n\r\0\x0B\xC2\xA0"); 
-            break; 
-        }
-    }
-    
-    return $found_value;
-}
 
 // formatch
 function formatTextWithEntities($text, $entities) {
@@ -659,60 +662,104 @@ function getConfigValue($key) {
         }
     }
 
-    if (!defined('CONFIG_FILE')) return null;
-
-    return fetchConfigValueFromFile(CONFIG_FILE, $key);
+    $config = getBotConfig();
+    return $config[strtolower($key)] ?? null;
 }
 
-function parseAnnniuFile() {
-    if (!defined('ANNIU') || !file_exists(ANNIU)) return null;
-    $content = file_get_contents(ANNIU);
-    if (empty($content)) return null;
-
-    $lines = explode("\n", $content);
+function parseAnnniuRawText($content) {
+    $lines = explode("\n", (string)$content);
     $inline_keyboard = [];
+    $color_map = ['红色' => 'danger', '蓝色' => 'primary', '绿色' => 'success'];
 
     foreach ($lines as $line) {
         $line = trim($line);
-        if (empty($line)) continue;
+        if ($line === '') continue;
+
         $row = [];
         if (preg_match_all('/\[(.*?)\]/', $line, $matches)) {
             foreach ($matches[1] as $inner_content) {
                 $parts = array_map('trim', explode('+', $inner_content));
-                
                 $btn = ['text' => ''];
                 $text_parts = [];
-                $color_map = ['红色'=>'danger','蓝色'=>'primary','绿色'=>'success'];
 
                 foreach ($parts as $part) {
                     if (filter_var($part, FILTER_VALIDATE_URL)) {
                         $btn['url'] = $part;
-                    } 
-                    elseif (preg_match('/^\{(.*?)\}$|^\d{11,}$/', $part, $emoji_matches)) {
-                        $emoji_id = !empty($emoji_matches[1]) ? $emoji_matches[1] : $part;
-                        if (is_numeric($emoji_id)) {
-                            $btn['icon_custom_emoji_id'] = $emoji_id;
-                        } else {
-                             $text_parts[] = $part; 
-                        }
-                    } 
-                    elseif (isset($color_map[$part])) {
+                    } elseif (preg_match('/^\{\{(\d+)\}\}$|^\{(\d+)\}$|^(\d{11,})$/', $part, $m)) {
+                        $btn['icon_custom_emoji_id'] = $m[1] !== '' ? $m[1] : ($m[2] !== '' ? $m[2] : $m[3]);
+                    } elseif (isset($color_map[$part])) {
                         $btn['style'] = $color_map[$part];
-                    } 
-                    else {
+                    } else {
                         $text_parts[] = $part;
                     }
                 }
-                
+
                 $btn['text'] = implode(' ', $text_parts);
                 if (!empty($btn['text']) && !empty($btn['url'])) {
                     $row[] = $btn;
                 }
             }
         }
+
         if (!empty($row)) $inline_keyboard[] = $row;
     }
-    return !empty($inline_keyboard) ? ['inline_keyboard' => $inline_keyboard] : null;
+
+    return $inline_keyboard;
+}
+
+function formatAnniuForPreview($buttons) {//预览函数
+    $style_names = ['danger' => '红色', 'primary' => '蓝色', 'success' => '绿色'];
+    $lines = [];
+
+    foreach ((array)$buttons as $row) {
+        $parts = [];
+        foreach ((array)$row as $btn) {
+            $part = (string)($btn['text'] ?? '');
+            if (!empty($btn['icon_custom_emoji_id'])) {
+                $part = '{' . $btn['icon_custom_emoji_id'] . '}' . $part;
+            }
+            if (!empty($btn['url'])) {
+                $part .= '+' . $btn['url'];
+            }
+            if (!empty($btn['style']) && isset($style_names[$btn['style']])) {
+                $part .= '+' . $style_names[$btn['style']];
+            }
+            $parts[] = '[' . $part . ']';
+        }
+        if (!empty($parts)) $lines[] = implode(' | ', $parts);
+    }
+
+    return !empty($lines) ? implode("\n", $lines) : '【空】';
+}
+
+function formatQidongForPreview($keyboard) {//映射函数
+    $style_names = ['danger' => '红色', 'primary' => '蓝色', 'success' => '绿色'];
+    $lines = [];
+
+    foreach ((array)($keyboard['keyboard'] ?? []) as $row) {
+        $parts = [];
+        foreach ((array)$row as $btn) {
+            $part = '';
+            if (!empty($btn['icon_custom_emoji_id'])) {
+                $part .= '{' . $btn['icon_custom_emoji_id'] . '}';
+            }
+            $part .= (string)($btn['text'] ?? '');
+            if (!empty($btn['style']) && isset($style_names[$btn['style']])) {
+                $part .= '[' . $style_names[$btn['style']] . ']';
+            }
+            $parts[] = $part;
+        }
+        if (!empty($parts)) $lines[] = implode(' | ', $parts);
+    }
+
+    return !empty($lines) ? implode("\n", $lines) : '【空】';
+}
+
+function parseAnnniuFile() {
+    $buttons = getBotConfig()['anniu'] ?? [];
+    if (empty($buttons) || !is_array($buttons)) return null;
+
+    return ['inline_keyboard' => $buttons];
 }
 
 function convertCustomEmojiToIdString($text, $entities) {
@@ -734,18 +781,15 @@ function convertCustomEmojiToIdString($text, $entities) {
     return $text;
 }
 function parseJianpanFile() {
-    if (!defined('JIANPAN') || !file_exists(JIANPAN)) return null; 
-    $content = file_get_contents(JIANPAN);
-    if ($content === false || empty(trim($content))) return null;
-    $decoded = json_decode($content, true);
-    if (is_array($decoded) && isset($decoded['keyboard'])) {
-        return $decoded;
-    }
-    return processRawKeyboardText($content);
+    $keyboard = getBotConfig()['qidong'] ?? null;
+    if (!is_array($keyboard) || empty($keyboard['keyboard'])) return null;
+
+    return $keyboard;
 }
 
 // 将原始文本行解析为按钮数组结构
 function processRawKeyboardText($raw_text) {
+    $raw_text = preg_replace('/\{\{(\d+)\}\}/', '{$1}', (string)$raw_text);
     $lines = explode("\n", $raw_text);
     $keyboard = [];
     $has_content = false;
@@ -803,16 +847,7 @@ if ($color_input) {
 
 // 解析关键词文件
 function parseGuanjianciFile($return_raw_structure = false) {
-    if (!defined('GUANJIANCI') || !file_exists(GUANJIANCI)) return null;
-
-    $content = @file_get_contents(GUANJIANCI);
-    if ($content === false || empty(trim($content))) return null;
-    
-    if (substr($content, 0, 3) === "\xef\xbb\xbf") {
-        $content = substr($content, 3);
-    }
-
-    $raw_configs = json_decode($content, true);
+    $raw_configs = getBotConfig()['guanjianci'] ?? [];
     if (!is_array($raw_configs)) return null;
 
     if ($return_raw_structure) return $raw_configs;
@@ -822,34 +857,11 @@ function parseGuanjianciFile($return_raw_structure = false) {
         $keyword = $config['word'] ?? '';
         if (empty($keyword)) continue;
 
-        $inline_keyboard = [];
-        if (!empty($config['buttons_raw'])) {
-            $raw_lines = is_array($config['buttons_raw']) ? $config['buttons_raw'] : [$config['buttons_raw']];
-            
-            foreach ($raw_lines as $raw_line) {
-                $sub_lines = explode("\n", str_replace("\r", "", $raw_line));
-                
-                foreach ($sub_lines as $line) {
-                    if (empty(trim($line))) continue;
-                    $line = str_replace('｜', '|', $line); 
-                    $buttons_raw_list = explode('|', $line);
-                    
-                    $row = [];
-                    foreach ($buttons_raw_list as $button_str) {
-                        $btn_data = parseKeywordButtonString($button_str);
-                        if ($btn_data) {
-                            $row[] = $btn_data;
-                        }
-                    }
-                    if (!empty($row)) $inline_keyboard[] = $row;
-                }
-            }
-        }
-
+        $buttons = $config['buttons'] ?? [];
         $responses[strtolower(str_replace(' ', '', $keyword))] = [
             'text' => $config['text'] ?? '',
             'url' => $config['url'] ?? '',
-            'markup' => !empty($inline_keyboard) ? ['inline_keyboard' => $inline_keyboard] : null
+            'markup' => !empty($buttons) ? ['inline_keyboard' => $buttons] : null
         ];
     }
 
@@ -1362,7 +1374,7 @@ if ($callback_data === 'menu_main') {
 }
 
     elseif ($callback_data === 'preview_start_message') {
-        $start_message = str_replace("\\n", "\n", getConfigValue('STARTMESSAGE') ?? "【未设置启动消息】");
+        $start_message = getConfigValue('STARTMESSAGE') ?? "【未设置启动消息】";
         $start_img_url = getConfigValue('STARTIMG');
         $inline_keyboard_markup = parseAnnniuFile();
         $admin_info = ['id' => $admin_id, 'username' => $update['callback_query']['from']['username'] ?? 'Admin', 'first_name' => 'Admin', 'last_name' => 'Preview'];
@@ -1373,7 +1385,7 @@ if ($callback_data === 'menu_main') {
 
     elseif ($callback_data === 'edit_start_text') {
         setUserState($conn, $admin_id, 'awaiting_start_text');
-        $current_text = str_replace("\\n", "\n", getConfigValue('STARTMESSAGE') ?? '【空】');
+        $current_text = getConfigValue('STARTMESSAGE') ?? '【空】';
         $text = "<tg-emoji emoji-id=\"5994750571041525522\">📝</tg-emoji> <b>编辑启动消息文本</b>\n\n";
         $text .= "当前文本内容：\n";
         $text .= "<code>" . htmlspecialchars($current_text) . "</code>\n\n";
@@ -1397,7 +1409,7 @@ if ($callback_data === 'menu_main') {
     }
     elseif ($callback_data === 'edit_start_buttons') {
         setUserState($conn, $admin_id, 'awaiting_start_buttons');
-        $current_buttons = file_exists(ANNIU) ? file_get_contents(ANNIU) : '【空】';
+        $current_buttons = formatAnniuForPreview(getBotConfig()['anniu'] ?? []);
         $text = "<tg-emoji emoji-id=\"6008258140108231117\">🔘</tg-emoji> <b>启动按钮管理</b>\n\n";
         $text .= "当前的内联按钮配置如下：\n";
         $text .= "<code>" . htmlspecialchars($current_buttons) . "</code>\n\n";
@@ -1442,10 +1454,7 @@ if ($callback_data === 'menu_main') {
         editTelegramMessage($admin_id, $message_id, $text, 'HTML', $markup);
     }elseif ($callback_data === 'menu_keyboard') {
         setUserState($conn, $admin_id, 'awaiting_keyboard');
-        $current_content = file_exists(JIANPAN) ? file_get_contents(JIANPAN) : '';
-        $decoded = json_decode($current_content, true);
-        $raw_text = (is_array($decoded) && isset($decoded['raw_text'])) ? $decoded['raw_text'] : $current_content;
-        if (empty($raw_text)) $raw_text = '【空】';
+        $raw_text = formatQidongForPreview(getBotConfig()['qidong'] ?? []);
         $preview_html = htmlspecialchars($raw_text);
         $preview_html = preg_replace(
             '/\{(\d+)\}/', 
@@ -1517,13 +1526,19 @@ if ($callback_data === 'menu_main') {
         }
 
         if ($config) {
-            $raw_buttons = implode("\n", $config['buttons_raw'] ?? []) ?: '【未设置】';
-            $preview_buttons = htmlspecialchars($raw_buttons);
-            $preview_buttons = preg_replace(
-                '/(\d{10,})/', 
-                '<tg-emoji emoji-id="$1">🔹</tg-emoji>', 
-                $preview_buttons
-            );
+            $button_rows = [];
+            foreach (($config['buttons'] ?? []) as $row) {
+                $labels = [];
+                foreach ($row as $btn) {
+                    $label = htmlspecialchars((string)($btn['text'] ?? ''), ENT_NOQUOTES, 'UTF-8');
+                    if (!empty($btn['icon_custom_emoji_id'])) {
+                        $label = '<tg-emoji emoji-id="' . $btn['icon_custom_emoji_id'] . '">🔹</tg-emoji> ' . $label;
+                    }
+                    $labels[] = $label;
+                }
+                $button_rows[] = implode(' | ', $labels);
+            }
+            $preview_buttons = !empty($button_rows) ? implode("\n", $button_rows) : '【未设置】';
 
             $text = "<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>编辑关键词</b>\n\n" .
                     "目标词: <code>" . htmlspecialchars($keyword_word) . "</code>\n\n" .
@@ -1597,49 +1612,8 @@ if ($callback_data === 'menu_main') {
             $reply_text = $config['text'] ?? '';
             $reply_url = $config['url'] ?? ''; 
             $reply_markup = [];
-            if (!empty($config['buttons_raw'])) {
-                 $inline_keyboard = [];
-                 $color_map = ['红色'=>'danger','蓝色'=>'primary','绿色'=>'success'];
-
-                 foreach($config['buttons_raw'] as $line) {
-                    $buttons_text = explode('|', $line); 
-                    $row = [];
-                    
-                    foreach ($buttons_text as $button_str) {
-                        $btn_data = ['text_parts' => [], 'url' => '', 'emoji' => '', 'style' => ''];
-                        $parts = explode('-', $button_str); 
-
-                        foreach ($parts as $part) {
-                            $part = trim($part);
-                            if (empty($part)) continue;
-                            if (empty($btn_data['url']) && preg_match('/^https?:\/\//i', $part)) {
-                                $btn_data['url'] = $part;
-                                continue;
-                            }
-                            if (empty($btn_data['emoji']) && (preg_match('/^\{+(\d+)\}+$/', $part, $m) || (is_numeric($part) && strlen($part) > 10))) {
-                                $btn_data['emoji'] = isset($m[1]) ? $m[1] : $part;
-                                continue;
-                            }
-                            if (empty($btn_data['style']) && isset($color_map[$part])) {
-                                $btn_data['style'] = $color_map[$part];
-                                continue;
-                            }
-                            $btn_data['text_parts'][] = $part;
-                        }
-                        if (!empty($btn_data['url']) && !empty($btn_data['text_parts'])) {
-                            $final_btn = [
-                                'text' => implode('-', $btn_data['text_parts']), // 重组
-                                'url' => $btn_data['url']
-                            ];
-                            if ($btn_data['emoji']) $final_btn['icon_custom_emoji_id'] = $btn_data['emoji'];
-                            if ($btn_data['style']) $final_btn['style'] = $btn_data['style']; 
-                            
-                            $row[] = $final_btn;
-                        }
-                    }
-                    if (!empty($row)) $inline_keyboard[] = $row;
-                 }
-                 if (!empty($inline_keyboard)) $reply_markup = ['inline_keyboard' => $inline_keyboard];
+            if (!empty($config['buttons']) && is_array($config['buttons'])) {
+                $reply_markup = ['inline_keyboard' => $config['buttons']];
             }
             // --- 按钮处理逻辑结束 ---
 
@@ -1808,7 +1782,7 @@ if ($callback_data === 'menu_main') {
     // 清理callback
     elseif ($callback_data === 'admin_clear_keywords') {
         if (reconstructAndWriteGuanjianciFile([])) {
-            answerCallbackQuery($callback_query_id, "✅ 文件已清理并初始化为 JSON 格式", true);
+            answerCallbackQuery($callback_query_id, "✅ 关键词库已清空", true);
             $text = "<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>关键词管理</b>\n\n库已清空，请重新添加。";
             $markup = [
                 'inline_keyboard' => [
@@ -1959,7 +1933,7 @@ elseif (preg_match('/^ban_(\d+)$/', $callback_data, $matches)) {
             $ban_message = "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> <b>您已被管理员封禁。</b>\n\n您发送的消息将不会被转发给管理员。";
             sendTelegramMessage($target_user_id, $ban_message, 'HTML');
         } else {
-            sendTelegramMessage($admin_id, "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 操作失败，可能用户不存在或数据库错误。")
+            sendTelegramMessage($admin_id, "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 操作失败，可能用户不存在或数据库错误。");
         }
     }
 
@@ -2030,7 +2004,7 @@ elseif ($current_state === 'awaiting_start_buttons') {
         $final_content = convertEntitiesToConfigFormat($text, $entities);
     }
     
-    $success = writeAnnniuFileContent($final_content);
+    $success = saveAnniuConfig(parseAnnniuRawText($final_content));
     
     if ($success) {
         sendTelegramMessage($chat_id, "<tg-emoji emoji-id=\"5776375003280838798\">✅</tg-emoji> 启动按钮已更新并记录图标 ID。", 'HTML');
@@ -2055,8 +2029,7 @@ elseif ($current_state === 'awaiting_start_buttons') {
             : "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 格式识别失败，请检查输入。";
 
         if ($keyboard_structure) {
-            $data = array_merge($keyboard_structure, ['raw_text' => $text_with_ids]);
-            writeJianpanFileContent(json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            saveQidongConfig($keyboard_structure);
         }
         sendTelegramMessage($chat_id, $message, 'HTML');
     }
@@ -2098,7 +2071,7 @@ elseif (strpos($current_state, 'awaiting_keyword_buttons_') === 0) {
         $buttons_data = [];
     }
     
-    $success = updateOrAddKeyword(base64_decode($encoded_kw), 'buttons_raw', $buttons_data);
+    $success = updateOrAddKeyword(base64_decode($encoded_kw), 'buttons', parseKeywordButtons($buttons_data));
     setUserState($conn, $user_id, 'none');
 
     $message = $success ? "<tg-emoji emoji-id=\"5776375003280838798\">✅</tg-emoji> 按钮更新成功！" : "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> 操作失败！";
@@ -2196,7 +2169,7 @@ if (strtolower(trim($text)) === '/start') {
     $reply_keyboard_markup = parseJianpanFile();
     $inline_keyboard_markup = parseAnnniuFile();
     $start_img_url = getConfigValue('STARTIMG');
-    $start_message = str_replace("\\n", "\n", getConfigValue('STARTMESSAGE') ?? "");
+    $start_message = getConfigValue('STARTMESSAGE') ?? "";
     
     // 替换变量
     $user_info = ['id' => $user_id, 'username' => $username, 'first_name' => $first_name, 'last_name' => $last_name];
@@ -2410,7 +2383,7 @@ if ($user_role === 'user' && $user_id && isUserRegistered($conn, $user_id)) {
             $metadata_message = "<tg-emoji emoji-id=\"5954175920506933873\">👤</tg-emoji>回复目标\n上一条消息是客户的原消息.\n<tg-emoji emoji-id=\"5877468380125990242\">💬</tg-emoji>请回复此条消息来回复客户.\n客户 ID: {$user_id}"; 
             foreach ($admin_ids as $admin_id) {
                 forwardTelegramMessage($admin_id, $chat_id, $message['message_id']);
-                sendTelegramMessage($admin_id, $metadata_message, HTML);
+                sendTelegramMessage($admin_id, $metadata_message, 'HTML');
             }
         }
     }

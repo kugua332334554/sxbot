@@ -1,5 +1,10 @@
 <?php
 
+if (PHP_VERSION_ID < 80200) {//判定是否小于82
+    http_response_code(403);//抛错误码
+    die('need php 82 or higher,now php version:' . PHP_VERSION);//输出错误
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // 确保使用 HTTPS
     $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (isset($_SERVER['SERVER_PORT']) && $_SERVER['SERVER_PORT'] == 443);
@@ -32,9 +37,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // 使用 16 字节的安全随机数生成 32 字符的十六进制密钥
         $config['secret_token'] = bin2hex(random_bytes(16));
     }
-    
-    $configDir = $config['config_dir'];
-    
+    //config dir 
+    $configDir = trim($config['config_dir'], "/\\ \t\n\r\0\x0B");
+    if ($configDir === '') {
+        die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：配置目录不能为空</h2></div>');
+    }
+
     // 检查并创建配置目录
     if (!is_dir($configDir)) {
         if (!mkdir($configDir, 0777, true)) {
@@ -42,13 +50,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    $sourceConfigFile = 'config.txt';
-    $targetConfigFile = $configDir . '/' . basename($sourceConfigFile);
+    $sourceConfigFile = 'config.php';
+    $targetConfigFile = $configDir . '/config.php';
 
     if (file_exists($sourceConfigFile)) {
         if (!rename($sourceConfigFile, $targetConfigFile)) {
-            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：配置目录已创建，但无法移动 config.txt 到 "' . htmlspecialchars($configDir) . '"。请检查文件权限或手动移动！</h2></div>');
+            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：配置目录已创建，但无法移动 config.php 到 "' . htmlspecialchars($configDir) . '"。请检查文件权限或手动移动！</h2></div>');
         }
+    }
+//config.php
+    $configContent = file_get_contents($targetConfigFile);
+    if ($configContent === false) {
+        die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法读取 "' . htmlspecialchars($targetConfigFile) . '"，请检查文件是否存在</h2></div>');
+    }
+
+    $dbReplacements = [
+        "define('DB_USER', '数据库用户');" => "define('DB_USER', " . var_export($config['db_user'], true) . ");",
+        "define('DB_PASS', '数据库密码');" => "define('DB_PASS', " . var_export($config['db_pass'], true) . ");",
+        "define('DB_NAME', '数据库名');" => "define('DB_NAME', " . var_export($config['db_name'], true) . ");",
+    ];
+    $newConfigContent = str_replace(array_keys($dbReplacements), array_values($dbReplacements), $configContent);
+
+    if (file_put_contents($targetConfigFile, $newConfigContent) === false) {
+        die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法写入 "' . htmlspecialchars($targetConfigFile) . '"，请检查文件权限</h2></div>');
     }
 
     // 处理 bot.php 文件配置替换
@@ -62,14 +86,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法读取bot.php文件</h2></div>');
     }
 
+    $configPathExpr = '__DIR__ . ' . var_export('/' . $configDir . '/config.php', true);
     $replacements = [
-        '你的密钥' => $config['secret_token'],
-        '你的TOKEN' => $config['bot_token'],
-        '你的根域名' => $config['main_domain'],
-        '数据库名' => $config['db_name'],
-        '数据库密码' => $config['db_pass'],
-        '数据库用户' => $config['db_user'],
-        '你的目录' => $config['config_dir']
+        "define('MY_SECRET_TOKEN', '你的密钥');" => "define('MY_SECRET_TOKEN', " . var_export($config['secret_token'], true) . ");",
+        "define('BOT_TOKEN', '你的TOKEN');" => "define('BOT_TOKEN', " . var_export($config['bot_token'], true) . ");",
+        "define('MAIN_BOT_DOMAIN', '你的根域名');" => "define('MAIN_BOT_DOMAIN', " . var_export($config['main_domain'], true) . ");",
+        "define('CONFIG_FILE', __DIR__ . '/你的目录/config.php');" => "define('CONFIG_FILE', " . $configPathExpr . ");",
     ];
 
     $newContent = str_replace(array_keys($replacements), array_values($replacements), $content);
@@ -87,17 +109,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($copyContent === false) {
             die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法读取 copy/bot.php 文件。</h2></div>');
         } else {
-            $mainDomainClean = rtrim($config['main_domain'], '/');
-            
             $copyReplacements = [
-                "define('DB_HOST', 'localhost');" => "define('DB_HOST', 'localhost');", 
-                "define('DB_USER', '数据库名');" => "define('DB_USER', '{$config['db_user']}');",
-                "define('DB_PASS', '数据库密码');" => "define('DB_PASS', '{$config['db_pass']}');",
-                "define('DB_NAME', '数据库名');" => "define('DB_NAME', '{$config['db_name']}');",
-                
-                "define('REMOTE_ADS_CONFIG_URL', '你的域名/ads.txt');" => "define('REMOTE_ADS_CONFIG_URL', '{$mainDomainClean}/ads.txt');",
-                "define('BROADCAST_SCRIPT_URL', 'https://你的域名/broadcast.php');" => "define('BROADCAST_SCRIPT_URL', '{$mainDomainClean}/broadcast.php');",
-                "https://t.me/你的主Bot用户名']];" => "https://t.me/{$config['bot_username']}']];",
+                "https://t.me/你的主Bot用户名" => "https://t.me/{$config['bot_username']}",
             ];
             
             $newCopyContent = str_replace(array_keys($copyReplacements), array_values($copyReplacements), $copyContent, $count);
@@ -114,7 +127,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     
 
     $massUpdateFile = 'mass_update.php';
-    $targetMassUpdateFile = $configDir . '/' . basename($massUpdateFile); 
 
     if (file_exists($massUpdateFile)) {
         $massContent = file_get_contents($massUpdateFile);
@@ -123,22 +135,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $massReplacements = [
-            "define('DB_USER', '数据库名');" => "define('DB_USER', '{$config['db_user']}');",
-            "define('DB_PASS', '数据库密码');" => "define('DB_PASS', '{$config['db_pass']}');",
-            "define('DB_NAME', '数据库名');" => "define('DB_NAME', '{$config['db_name']}');",
-            "define('BOT_TOKEN', '你的TOKEN');" => "define('BOT_TOKEN', '{$config['bot_token']}');",
-            "define('MAIN_BOT_DOMAIN', '你的根域名');" => "define('MAIN_BOT_DOMAIN', '{$config['main_domain']}');",
+            "define('BOT_TOKEN', '你的TOKEN');" => "define('BOT_TOKEN', " . var_export($config['bot_token'], true) . ");",
+            "define('MAIN_BOT_DOMAIN', '你的根域名');" => "define('MAIN_BOT_DOMAIN', " . var_export($config['main_domain'], true) . ");",
+            "define('CONFIG_FILE', __DIR__ . '/你的目录/config.php');" => "define('CONFIG_FILE', " . $configPathExpr . ");",
         ];
 
         $newMassContent = str_replace(array_keys($massReplacements), array_values($massReplacements), $massContent);
 
-   //     if (file_put_contents($massUpdateFile, $newMassContent) === false) {
-   //         die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法写入 mass_update.php 文件（配置替换失败），请检查文件权限</h2></div>');
-     //   }
-
-   //     if (!rename($massUpdateFile, $targetMassUpdateFile)) {
-   //         die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：mass_update.php 已配置，但无法移动到 "' . htmlspecialchars($configDir) . '"。请检查文件权限或手动移动！</h2></div>');
-   //     }
+        if (file_put_contents($massUpdateFile, $newMassContent) === false) {
+            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">错误：无法写入 mass_update.php 文件（配置替换失败），请检查文件权限</h2></div>');
+        }
     }
 
     
@@ -151,10 +157,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (file_exists($sqlFile)) {
         $sqlContent = file_get_contents($sqlFile);
         
-        $mysqli = @new mysqli($dbHost, $config['db_user'], $config['db_pass'], $config['db_name']);
+        try {
+            $mysqli = new mysqli($dbHost, $config['db_user'], $config['db_pass'], $config['db_name']);
+        } catch (mysqli_sql_exception $e) {
+            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">数据库连接错误：</h2><p>连接数据库失败！请检查数据库信息和权限是否正确。错误信息: ' . htmlspecialchars($e->getMessage(), ENT_QUOTES, 'UTF-8') . '</p></div>');
+        }
 
         if ($mysqli->connect_error) {
-            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">数据库连接错误：</h2><p>连接数据库失败！请检查数据库信息和权限是否正确。错误信息: ' . $mysqli->connect_error . '</p></div>');
+            die('<div class="mdui-typo mdui-container mdui-p-a-3"><h2 class="mdui-text-color-red">数据库连接错误：</h2><p>连接数据库失败！请检查数据库信息和权限是否正确。错误信息: ' . htmlspecialchars($mysqli->connect_error, ENT_QUOTES, 'UTF-8') . '</p></div>');
         } else {
             $mysqli->set_charset('utf8mb4');
             
@@ -177,9 +187,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $mysqli->close();
         }
     } else {
-        $dbImportSuccess = true; 
+        $dbImportSuccess = true;
     }
-    
+
+    $deFile = __FILE__;
+    $selfDeleteWarning = '';
+    if (!@unlink($deFile)) {
+        register_shutdown_function(function () use ($deFile) {
+            @unlink($deFile);
+        });
+        $selfDeleteWarning = '部署文件未删除!请手动删除!';//抛错误
+    }
+
     // Webhook 注册和成功页面输出
     $webhookEndpoint = rtrim($config['main_domain'], '/') . '/bot.php';
     $encodedWebhookEndpoint = rawurlencode($webhookEndpoint);
@@ -207,8 +226,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     echo '<a href="' . htmlspecialchars($registrationUrl) . '" target="_blank" class="mdui-btn mdui-btn-raised mdui-ripple mdui-color-theme-accent mdui-m-r-2" style="width: calc(50% - 10px);">一键打开注册链接</a>';
     
     echo '<button class="mdui-btn mdui-btn-raised mdui-ripple mdui-color-blue" onclick="copyWebhookUrl()" style="width: calc(50% - 10px);">复制链接</button>';
-    
-    echo '<p class="mdui-text-color-red mdui-m-t-4 mdui-text-center">⚠️ 配置完成后请立即删除`de.php` 文件以确保安全！管理员需要到数据库user表中identity改为admin。</p>';
+    //新
+    if ($selfDeleteWarning === '') {
+        echo '<p class="mdui-text-color-green mdui-m-t-4 mdui-text-center">de.php 与 db.sql 已自动清理。管理员需要到数据库 user 表中把 identity 改为 admin。</p>';
+    } else {
+        echo '<p class="mdui-text-color-red mdui-m-t-4 mdui-text-center">' . htmlspecialchars($selfDeleteWarning, ENT_QUOTES, 'UTF-8') . ' 管理员需要到数据库 user 表中把 identity 改为 admin。</p>';
+    }
     
     echo '</div>';
     
@@ -293,7 +316,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <div class="mdui-toolbar">
             <a href="javascript:;" class="mdui-typo-title">sxBot 配置工具</a>
             <div class="mdui-toolbar-spacer"></div>
-            <a href="javascript:;" class="mdui-btn mdui-btn-icon" onclick="showCopyright()">
+            <a href="javascript:;" class="mdui-btn mdui-btn-icon" onclick="showcr()">
                 <i class="mdui-icon material-icons">info_outline</i>
             </a>
         </div>
@@ -318,20 +341,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         
         $phpVersion = PHP_VERSION;
-        $isRecommendedPhp = version_compare($phpVersion, '7.2.0', '>=') && version_compare($phpVersion, '8.0.0', '<'); 
+        $isRecommendedPhp = version_compare($phpVersion, '8.2.0', '>=');
 
         if ($isRecommendedPhp) {
             $phpBorderClass = 'border-green';
             $phpIconColorClass = 'mdui-text-color-green';
             $phpIcon = 'check_circle'; 
             $phpStatusText = 'PHP 版本推荐';
-            $phpMessageDetail = '当前版本 ' . $phpVersion . ' (7.2 - 8.0)。';
+            $phpMessageDetail = '当前版本 ' . $phpVersion . '（兼容 8.2+，推荐 8.3+）。';
         } else {
             $phpBorderClass = 'border-orange';
             $phpIconColorClass = 'mdui-text-color-orange';
             $phpIcon = 'warning'; 
             $phpStatusText = 'PHP 版本警告';
-            $phpMessageDetail = '当前版本 ' . $phpVersion . ' (不推荐的PHP很可能造成故障)(推荐版本7.2 - 8.0)。';
+            $phpMessageDetail = '当前版本 ' . $phpVersion . '（兼容 8.2+，推荐 8.3+）。';
         }
         
         $disableForm = !$isSecure;
@@ -471,7 +494,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     <script src="https://unpkg.com/mdui@1.0.2/dist/js/mdui.min.js"></script>
     <script>
-        function showCopyright() {
+        function showcr() { //展示about弹窗
             mdui.dialog({
                 title: 'about',
                 content: '本软体由 Sakura 开发，并且公开于GitHub仓库，不收取任何费用。<br><br> Github:https://github.com/kugua332334554/sxbot <br><br> 其他项目 postbot:https://github.com/kugua332334554/postbot<br><br>版权所有 &copy; Sakura。',

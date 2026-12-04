@@ -1,19 +1,24 @@
 <?php
 
+require_once __DIR__ . '/OkpaySign.php';//新sign文件
+
 class OkayPay
 {
     protected $id;
     protected $token;
+    protected $payment_mode;
+    protected $url;
     protected $api_url_payLink;
     protected $api_url_transfer;
     protected $api_url_TransactionHistory;
     protected $api_url_checkTransferByTxid;
 
 
-    public function __construct($id, $token)
+    public function __construct($id, $token, $paymentMode = 0)
     {
         $this->id = $id;
         $this->token = $token;
+        $this->payment_mode = ((int)$paymentMode === 1) ? 1 : 0;//判定是否开启new/old
 
         $api_url = 'https://api.okaypay.me/shop/';
         $this->api_url_payLink    = $api_url . 'payLink';
@@ -123,6 +128,10 @@ class OkayPay
     // 校验数据签名
     public function checkSign($data)
     {
+        if ($this->payment_mode === 1) {//模式1就走新签名文件
+            return \Okpay\OkpaySign::verify($data, $this->token);
+        }
+
         $in_sign = $data['sign'];
         unset($data['sign']);
         $data = array_filter($data);
@@ -131,10 +140,20 @@ class OkayPay
         return $in_sign == $sign ? true : false;
     }
 
+    //根据版本数据构建请求体
+    protected function buildRequest(array $data)
+    {
+        if ($this->payment_mode === 1) {
+            return \Okpay\OkpaySign::signedRequest($data, $this->id, $this->token);
+        }
+
+        return $this->sign($data);
+    }
+
     // 数据发送
     public function post($data)
     {
-        $data   = $this->sign($data);
+        $data = $this->buildRequest($data);
         // echo $this->url;
         // exit(json_encode($data));
         $ch = curl_init();

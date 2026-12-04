@@ -1,13 +1,12 @@
 <?php
-ignore_user_abort(true); 
-set_time_limit(0);      
 
-// 日志函数
-function logBroadcastError($message) {
-    $log_file = __DIR__ . '/broadcast.log';
-    $timestamp = date("[Y-m-d H:i:s]");
-    file_put_contents($log_file, $timestamp . " " . $message . PHP_EOL, FILE_APPEND);
+if (PHP_VERSION_ID < 80200) {//判定是否小于82
+    http_response_code(403);//抛错误码
+    die('need php 82 or higher,now php version:' . PHP_VERSION);//输出错误
 }
+
+ignore_user_abort(true);
+set_time_limit(0);
 
 // 单次请求函数
 function sendTelegramRequest($bot_token, $method, $params) {
@@ -24,8 +23,7 @@ function sendTelegramRequest($bot_token, $method, $params) {
     $response = curl_exec($ch);
     $error = curl_error($ch);
     curl_close($ch);
-    if ($error) {
-        logBroadcastError("cURL Error: " . $error);
+    if ($error) {//不writelog
         return null;
     }
     return json_decode($response, true);
@@ -40,18 +38,15 @@ $admin_chat_id = $_REQUEST['admin_id'] ?? '';
 
 // 参数验证
 if (empty($bot_token) || empty($user_ids_json) || empty($admin_chat_id)) {
-    logBroadcastError("Missing required parameters");
     die('Invalid parameters');
 }
 
 if (empty($broadcast_text) && empty($photo_file_id)) {
-    logBroadcastError("No content to broadcast");
     die('No content provided');
 }
 
 $user_ids = json_decode($user_ids_json, true);
 if (!is_array($user_ids) || empty($user_ids)) {
-    logBroadcastError("Invalid user IDs");
     die('Invalid user list');
 }
 
@@ -118,10 +113,8 @@ foreach ($chunks as $chunk) {
             $success_count++;
         } else {
             $fail_count++;
-            $error_desc = $response['description'] ?? 'Unknown API Error';
-            logBroadcastError("Failed for user_id {$item['uid']}: {$error_desc}");
         }
-        
+
         curl_multi_remove_handle($mh, $item['ch']);
         curl_close($item['ch']);
     }
@@ -130,7 +123,7 @@ foreach ($chunks as $chunk) {
     $end_time = microtime(true);
     $execution_time = $end_time - $start_time;
     if ($execution_time < 1.0) {
-        usleep((1.0 - $execution_time) * 1000000);
+        usleep((int)max(0, (1.0 - $execution_time) * 1000000));
     }
 }
 
@@ -147,7 +140,5 @@ sendTelegramRequest($bot_token, 'sendMessage', [
     'text' => $report_message,
     'parse_mode' => 'HTML'
 ]);
-
-logBroadcastError("Broadcast completed. Success: {$success_count}, Failed: {$fail_count}");
 
 echo "Broadcast task completed";

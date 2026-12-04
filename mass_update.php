@@ -1,29 +1,58 @@
 <?php
 
+if (PHP_VERSION_ID < 80200) {//判定是否小于82
+    http_response_code(403);//抛错误码
+    die('need php 82 or higher,now php version:' . PHP_VERSION);//输出错误
+}
 // 发布环境不带日志版
 // cf
-define('DB_HOST', 'localhost');
-define('DB_USER', '数据库名');
-define('DB_PASS', '数据库密码');
-define('DB_NAME', '数据库名');
-
 define('BOT_TOKEN', '你的TOKEN'); // tk
 define('MAIN_BOT_DOMAIN', '你的根域名');
 define('USER_DATA_BASE_DIR', __DIR__ . '/userdata/');
 define('COPY_SOURCE_FILE', __DIR__ . '/copy/bot.php');
+define('CONFIG_FILE', __DIR__ . '/你的目录/config.php');
+
+if (!is_file(CONFIG_FILE)) {
+    http_response_code(500);
+    die('error to find config file');
+}
+require_once CONFIG_FILE;
 
 // 后台
 ignore_user_abort(true);
 set_time_limit(0); // 取消超时限制
 
+//hmac signed
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {//post体
+    http_response_code(403);
+    die('Forbidden');
+}
+
+$timestamp = $_POST['timestamp'] ?? '';
+$signature = $_POST['token'] ?? '';
+if (!is_string($timestamp) || !is_string($signature) || !ctype_digit($timestamp) || abs(time() - (int)$timestamp) > 300) {
+    http_response_code(403);
+    die('Forbidden');
+}
+
+$expected_signature = hash_hmac('sha256', $timestamp, BOT_TOKEN);
+if (!hash_equals($expected_signature, strtolower($signature))) {
+    http_response_code(403);
+    die('Forbidden');
+}
+
 $admin_chat_id = $_POST['admin_id'] ?? null;
 
 //con db
 function connectDB() {
-    $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    try {
+        $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
+    } catch (mysqli_sql_exception $e) {
+        return null;
+    }
     if ($conn->connect_error) {
         // 移除日志记录
-        return null; 
+        return null;
     }
     $conn->set_charset('utf8mb4');
     return $conn;
@@ -105,13 +134,15 @@ foreach ($bots as $bot) {
         '__SUB_BOT_ADMIN_ID__',
         '__SUB_BOT_USER_TABLE__',
         'YOUR_SUB_BOT_TOKEN_HERE',
-        '__YOUR_SECRET_TOKEN__' 
+        '__YOUR_SECRET_TOKEN__',
+        '__CONFIG_FILE__'
     ];
     $replacements = [
-        $owner_id,      
-        $username,      
-        $token,         
-        $secret_token   
+        $owner_id,
+        $username,
+        $token,
+        $secret_token,
+        CONFIG_FILE
     ];
 
     $new_content = str_replace($placeholders, $replacements, $source_content);
