@@ -45,7 +45,8 @@ function getBotConfig() {
         'startimg'     => 'none',
         'anniu'        => [],
         'qidong'       => null,
-        'guanjianci'   => []
+        'guanjianci'   => [],
+        'verify'       => 'off'
     ];
 
     $conn = getDbConnection();
@@ -93,6 +94,59 @@ function updateConfigValue($key, $new_value) {
     $config = getBotConfig();
     $config[strtolower($key)] = $new_value;
     return saveBotConfig($config);
+}
+
+function saveReplyTargetCache($cache) {
+    $config = getBotConfig();
+    $config['reply_targets'] = $cache;
+    return saveBotConfig($config);
+}
+
+function setReplyTarget($admin_id, $target_id) {
+    $cache = getBotConfig()['reply_targets'] ?? [];
+    if (!is_array($cache)) {
+        $cache = [];
+    }
+
+    $cache[(string)(int)$admin_id] = [
+        'target_id' => (int)$target_id,
+        'expires_at' => time() + 600
+    ];
+
+    return saveReplyTargetCache($cache);
+}
+
+function getReplyTargetInfo($conn, $admin_id) {
+    $cache = getBotConfig()['reply_targets'] ?? [];
+    if (!is_array($cache)) {
+        return null;
+    }
+
+    $key = (string)(int)$admin_id;
+    if (!isset($cache[$key]) || !is_array($cache[$key])) {
+        return null;
+    }
+
+    $target_id = (int)($cache[$key]['target_id'] ?? 0);
+    $expires_at = (int)($cache[$key]['expires_at'] ?? 0);
+
+    if ($target_id <= 0 || $expires_at <= time() || getUserRole($conn, $target_id) !== 'user') {
+        unset($cache[$key]);
+        saveReplyTargetCache($cache);
+        return null;
+    }
+
+    return ['target_id' => $target_id, 'expires_at' => $expires_at];
+}
+
+function clearReplyTarget($admin_id) {
+    $cache = getBotConfig()['reply_targets'] ?? [];
+    if (!is_array($cache)) {
+        return true;
+    }
+
+    unset($cache[(string)(int)$admin_id]);
+    return saveReplyTargetCache($cache);
 }
 
 function updateStartMessageInConfig($new_message) {
@@ -396,6 +450,124 @@ function getBannedUsersPaginated($conn, $page = 1, $per_page = 5) {
     return ['users' => $users, 'total_pages' => $total_pages];
 }
 
+function getChatTargetUsers($conn, $page = 1, $per_page = 8) {
+    if ($conn === null) {
+        return ['users' => [], 'total_pages' => 1];
+    }
+
+    $table = SUB_BOT_USER_TABLE;
+    $page = max(1, (int)$page);
+    $offset = ($page - 1) * $per_page;
+
+    $count_result = $conn->query("SELECT COUNT(*) AS count FROM `$table` WHERE `role` = 'user'");
+    if (!$count_result) {
+        return ['users' => [], 'total_pages' => 1];
+    }
+
+    $total_users = (int)$count_result->fetch_assoc()['count'];
+    $total_pages = max(1, (int)ceil($total_users / $per_page));
+
+    $users = [];
+    $stmt = $conn->prepare("SELECT `id`, `username`, `first_name`, `last_name` FROM `$table` WHERE `role` = 'user' ORDER BY `id` DESC LIMIT ? OFFSET ?");
+    if ($stmt === false) {
+        return ['users' => [], 'total_pages' => $total_pages];
+    }
+
+    $stmt->bind_param("ii", $per_page, $offset);
+    if ($stmt->execute()) {
+        $result = $stmt->get_result();
+        while ($row = $result->fetch_assoc()) {
+            $users[] = $row;
+        }
+    }
+    $stmt->close();
+
+    return ['users' => $users, 'total_pages' => $total_pages];
+}
+
+function getChatTargetUser($conn, $tg_id) {
+    if ($conn === null) {
+        return null;
+    }
+
+    $table = SUB_BOT_USER_TABLE;
+    $stmt = $conn->prepare("SELECT `id`, `username`, `first_name`, `last_name` FROM `$table` WHERE `id` = ? AND `role` = 'user' LIMIT 1");
+    if ($stmt === false) {
+        return null;
+    }
+
+    $stmt->bind_param("i", $tg_id);
+    $user = null;
+    if ($stmt->execute()) {
+        $result = $stmt->get_result();
+        $row = $result->fetch_assoc();
+        if ($row) {
+            $user = $row;
+        }
+    }
+    $stmt->close();
+    return $user;
+}
+
+function getChatTargetDisplayName($user) {
+    $display = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''));
+    if (!empty($user['username'])) {
+        $display = '@' . $user['username'];
+    }
+    if ($display === '') {
+        $display = '用户 ' . ($user['id'] ?? '');
+    }
+
+    return $display;
+}
+
+function getReplyTargetPicker($conn, $page = 1) {
+    $data = getChatTargetUsers($conn, $page);
+
+    $text = "<tg-emoji emoji-id=\"6246856389583446208\">💬</tg-emoji> <b>选择聊天对象</b>\n\n";
+    $text .= "选择后 10 分钟内直接发送任意消息，都会转发给该用户。\n";
+
+    if (empty($data['users'])) {
+        $text .= "目前还没有可选择的用户。";
+    }
+
+    $markup = ['inline_keyboard' => []];
+    foreach ($data['users'] as $user) {
+        $markup['inline_keyboard'][] = [[
+            'text' => getChatTargetDisplayName($user),
+            'callback_data' => 'reply_target_select_' . (int)$user['id'],
+            'icon_custom_emoji_id' => '6190502329851056432'
+        ]];
+    }
+
+    $pagination_row = [];
+    if ($page > 1) {
+        $pagination_row[] = [
+            'text' => '上一页',
+            'callback_data' => 'reply_target_list_page_' . ($page - 1),
+            'icon_custom_emoji_id' => '5877536313623711363'
+        ];
+    }
+    if ($page < $data['total_pages']) {
+        $pagination_row[] = [
+            'text' => '下一页',
+            'callback_data' => 'reply_target_list_page_' . ($page + 1),
+            'icon_custom_emoji_id' => '5875506366050734240'
+        ];
+    }
+    if (!empty($pagination_row)) {
+        $markup['inline_keyboard'][] = $pagination_row;
+    }
+
+    $markup['inline_keyboard'][] = [[
+        'text' => '返回主菜单',
+        'callback_data' => 'menu_main',
+        'icon_custom_emoji_id' => '5877629862306385808'
+    ]];
+
+    return ['text' => $text, 'markup' => $markup];
+}
+
 /**
  * 检查用户是否已在数据库中注册。
  */
@@ -648,8 +820,8 @@ function formatTextWithEntities($text, $entities) {
 // Readpet
 function getConfigValue($key) {
     if ($key === 'ADS' && defined('REMOTE_ADS_CONFIG_URL')) {
-        $ads_value = @file_get_contents(REMOTE_ADS_CONFIG_URL); 
-        
+        $ads_value = @file_get_contents(REMOTE_ADS_CONFIG_URL);
+
         if ($ads_value !== false) {
              if (substr($ads_value, 0, 3) === "\xef\xbb\xbf") {
                  $ads_value = substr($ads_value, 3);
@@ -664,6 +836,252 @@ function getConfigValue($key) {
 
     $config = getBotConfig();
     return $config[strtolower($key)] ?? null;
+}
+
+function getVerifyMode() {
+    $mode = strtolower((string)getConfigValue('VERIFY'));
+    return in_array($mode, ['button', 'math', 'image'], true) ? $mode : 'off';
+}
+
+function getVerifyMenu() {
+    $mode = getVerifyMode();
+    $names = [
+        'off' => '关闭',
+        'button' => '按钮验证',
+        'math' => '算术验证',
+        'image' => '图片验证码'
+    ];
+
+    $text = "<tg-emoji emoji-id=\"6302828635313146274\">😎</tg-emoji> <b>启动验证</b>\n\n";
+    $text .= "当前模式：{$names[$mode]}\n\n";
+    $text .= "开启后，新用户需完成验证才能向机器人发送消息；管理员不受影响。\n";
+    $text .= "图片验证码需要 PHP GD，未启用时会自动使用算术验证。";
+
+    $markup = [
+        'inline_keyboard' => [
+            [[
+                'text' => '关闭验证',
+                'callback_data' => 'verify_mode_off',
+                'icon_custom_emoji_id' => '5814312157348635086'
+            ]],
+            [[
+                'text' => '按钮验证',
+                'callback_data' => 'verify_mode_button',
+                'icon_custom_emoji_id' => '5325865356638569272'
+            ]],
+            [[
+                'text' => '算术验证',
+                'callback_data' => 'verify_mode_math',
+                'icon_custom_emoji_id' => '5303214794336125778'
+            ]],
+            [[
+                'text' => '图片验证码',
+                'callback_data' => 'verify_mode_image',
+                'icon_custom_emoji_id' => '5776140558196019166'
+            ]],
+            [[
+                'text' => '返回主菜单',
+                'callback_data' => 'menu_main',
+                'icon_custom_emoji_id' => '5877629862306385808'
+            ]]
+        ]
+    ];
+
+    return ['text' => $text, 'markup' => $markup];
+}
+
+function sendStartContent($conn, $chat_id, $user_id, $username, $first_name, $last_name) {
+    $reply_keyboard_markup = parseJianpanFile();
+    $inline_keyboard_markup = parseAnnniuFile();
+    $start_img_url = getConfigValue('STARTIMG');
+    $start_message = getConfigValue('STARTMESSAGE') ?? "";
+
+    $user_info = [
+        'id' => $user_id,
+        'username' => $username,
+        'first_name' => $first_name,
+        'last_name' => $last_name
+    ];
+    $start_message = replaceUserVariables($start_message, $user_info);
+
+    $ads_value = getConfigValue('ADS');
+    if ($ads_value && getBotCostStatus($conn) === 'free') {
+        $start_message .= "\n\n" . $ads_value;
+    }
+
+    sendResponse($chat_id, $start_message, $start_img_url, $inline_keyboard_markup, $reply_keyboard_markup);
+}
+
+function notifyAdminsNewUser($conn, $user_id, $username, $first_name, $last_name) {
+    $username_display = $username ? "@{$username}" : trim($first_name . " " . $last_name);
+    $admin_notification = "<tg-emoji emoji-id=\"5922612721244704425\">👀</tg-emoji><b>新用户启动通知</b>\n" .
+                          "<tg-emoji emoji-id=\"5920344347152224466\">👤</tg-emoji>用户: {$username_display}\n" .
+                          "<tg-emoji emoji-id=\"5846008814129649022\">🆔</tg-emoji>ID: <code>{$user_id}</code>\n\n" .
+                          "<tg-emoji emoji-id=\"5877468380125990242\">💬</tg-emoji><i>请回复此条消息来回复客户。</i>";
+
+    $keyboard = [
+        'inline_keyboard' => [[
+            [
+                'text' => '永久封禁该用户',
+                'callback_data' => "ban_{$user_id}",
+                'icon_custom_emoji_id' => '5922712343011135025'
+            ]
+        ]]
+    ];
+
+    foreach (getAllAdmins($conn) as $admin_id) {
+        if ((int)$admin_id !== (int)$user_id) {
+            sendTelegramMessage($admin_id, $admin_notification, 'HTML', $keyboard);
+        }
+    }
+}
+
+function sendMathCaptcha($conn, $chat_id, $user_id, $message_id = null) {
+    $a = random_int(1, 9);
+    $b = random_int(1, 9);
+    $answer = $a + $b;
+    setUserState($conn, $user_id, 'verify_math_' . $answer);
+
+    $options = [$answer];
+    while (count($options) < 4) {
+        $candidate = random_int(1, 18);
+        if (!in_array($candidate, $options, true)) {
+            $options[] = $candidate;
+        }
+    }
+    shuffle($options);
+
+    $row = [];
+    foreach ($options as $option) {
+        $row[] = [
+            'text' => (string)$option,
+            'callback_data' => 'verify_math_' . $option
+        ];
+    }
+
+    $markup = [
+        'inline_keyboard' => [
+            $row,
+            [[
+                'text' => '换一题',
+                'callback_data' => 'verify_math_refresh',
+                'icon_custom_emoji_id' => '5814288672467460198'
+            ]]
+        ]
+    ];
+    $text = "<tg-emoji emoji-id=\"5303214794336125778\">🧮</tg-emoji> <b>启动验证</b>\n请计算：<code>{$a} + {$b} = ?</code>\n\n点击下方正确答案完成验证。";
+
+    if ($message_id) {
+        editTelegramMessage($chat_id, $message_id, $text, 'HTML', $markup);
+    } else {
+        sendTelegramMessage($chat_id, $text, 'HTML', $markup);
+    }
+}
+
+function sendImageCaptcha($conn, $chat_id, $user_id) {
+    $code = str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT);
+    setUserState($conn, $user_id, 'verify_image_' . $code);
+
+    if (!function_exists('imagecreatetruecolor') || !function_exists('imagepng')) {
+        sendMathCaptcha($conn, $chat_id, $user_id);
+        return;
+    }
+
+    $dir = __DIR__ . '/captcha';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
+
+    foreach (glob($dir . '/*.png') ?: [] as $file) {
+        if (time() - filemtime($file) > 600) {
+            @unlink($file);
+        }
+    }
+
+    $name = bin2hex(random_bytes(8));
+    $path = $dir . '/' . $name . '.png';
+    $image = imagecreatetruecolor(120, 40);
+    $white = imagecolorallocate($image, 255, 255, 255);
+    $black = imagecolorallocate($image, 30, 30, 30);
+    imagefilledrectangle($image, 0, 0, 120, 40, $white);
+
+    for ($i = 0; $i < 6; $i++) {
+        $color = imagecolorallocate($image, random_int(80, 220), random_int(80, 220), random_int(80, 220));
+        imageline($image, random_int(0, 120), random_int(0, 40), random_int(0, 120), random_int(0, 40), $color);
+    }
+    imagestring($image, 5, 22, 12, $code, $black);
+
+    if (!imagepng($image, $path)) {
+        imagedestroy($image);
+        sendMathCaptcha($conn, $chat_id, $user_id);
+        return;
+    }
+    imagedestroy($image);
+
+    global $request_base_url;
+    $url = $request_base_url . '/userdata/' . BOT_USERNAME . '/captcha/' . $name . '.png';
+    $markup = [
+        'inline_keyboard' => [[
+            [
+                'text' => '换一张',
+                'callback_data' => 'verify_image_refresh',
+                'icon_custom_emoji_id' => '5814288672467460198'
+            ]
+        ]]
+    ];
+    sendTelegramPhoto($chat_id, $url, "<tg-emoji emoji-id=\"5776140558196019166\">📷</tg-emoji> <b>启动验证</b>\n请输入图片中的 4 位数字完成验证。", $markup, 'HTML');
+}
+
+function sendVerifyChallenge($conn, $chat_id, $user_id, $message_id = null) {
+    $mode = getVerifyMode();
+
+    if ($mode === 'math') {
+        sendMathCaptcha($conn, $chat_id, $user_id, $message_id);
+        return;
+    }
+    if ($mode === 'image') {
+        sendImageCaptcha($conn, $chat_id, $user_id);
+        return;
+    }
+
+    setUserState($conn, $user_id, 'verify_button');
+    $markup = [
+        'inline_keyboard' => [[
+            [
+                'text' => '我是真人，点击验证',
+                'callback_data' => 'verify_button',
+                'icon_custom_emoji_id' => '5325865356638569272'
+            ]
+        ]]
+    ];
+    $text = "<tg-emoji emoji-id=\"6246734850598903154\">✅</tg-emoji> <b>启动验证</b>\n为阻止广告机器人，请点击下方按钮完成验证。";
+
+    if ($message_id) {
+        editTelegramMessage($chat_id, $message_id, $text, 'HTML', $markup);
+    } else {
+        sendTelegramMessage($chat_id, $text, 'HTML', $markup);
+    }
+}
+
+function completeVerification($conn, $chat_id, $user_id, $username, $first_name, $last_name, $message_id = null) {
+    setUserState($conn, $user_id, 'verified');
+
+    if ($message_id) {
+        editTelegramMessage(
+            $chat_id,
+            $message_id,
+            "<tg-emoji emoji-id=\"6323080054653847847\">😄</tg-emoji> 验证通过，正在为您加载机器人...",
+            'HTML',
+            ['inline_keyboard' => []]
+        );
+    }
+
+    sendUserStartFlow($conn, $chat_id, $user_id, $username, $first_name, $last_name);
+}
+
+function sendUserStartFlow($conn, $chat_id, $user_id, $username, $first_name, $last_name) {
+    sendStartContent($conn, $chat_id, $user_id, $username, $first_name, $last_name);
+    notifyAdminsNewUser($conn, $user_id, $username, $first_name, $last_name);
 }
 
 function parseAnnniuRawText($content) {
@@ -875,7 +1293,7 @@ function sendTelegramMessage($chat_id, $text, $parse_mode = 'HTML', $reply_marku
 
     $url = 'https://api.telegram.org/bot' . BOT_TOKEN . '/sendMessage';
     $data = [
-        'chat_id' => $chat_id, 
+        'chat_id' => $chat_id,
         'text' => $text,
         'parse_mode' => $parse_mode,
         'reply_markup' => $reply_markup ? json_encode($reply_markup) : null,
@@ -914,10 +1332,10 @@ function sendTelegramPhoto($chat_id, $photo_url, $caption = null, $reply_markup 
 
     $url = 'https://api.telegram.org/bot' . BOT_TOKEN . '/sendPhoto';
     $data = [
-        'chat_id' => $chat_id, 
+        'chat_id' => $chat_id,
         'photo' => $photo_url,
         'caption' => $caption,
-        'parse_mode' => $parse_mode, 
+        'parse_mode' => $parse_mode,
         'reply_markup' => $reply_markup ? json_encode($reply_markup) : null
     ];
 
@@ -974,7 +1392,7 @@ function sendTelegramVideo($chat_id, $video_url, $caption = null, $reply_markup 
 
     $url = 'https://api.telegram.org/bot' . BOT_TOKEN . '/sendVideo';
     $data = [
-        'chat_id' => $chat_id, 
+        'chat_id' => $chat_id,
         'video' => $video_url,
         'caption' => $caption,
         'parse_mode' => $parse_mode,
@@ -1136,14 +1554,19 @@ function getAdminMainMenu($conn) {
             ],
             [
                 [
-                    'text' => '使用教程', 
+                    'text' => '启动验证',
+                    'callback_data' => 'menu_verify',
+                    'icon_custom_emoji_id' => '6246734850598903154'
+                ],
+                [
+                    'text' => '使用教程',
                     'callback_data' => 'menu_tutorial',
                     'icon_custom_emoji_id' => '5411369574157286161'
                 ]
             ]
         ]
     ];
-    
+
     if (getBotCostStatus($conn) === 'free') {
         $markup['inline_keyboard'][] = [
             [
@@ -1160,10 +1583,10 @@ function getAdminMainMenu($conn) {
 
 // 核心响应发送函数
 function sendResponse(
-    $chat_id, 
-    $text_content, 
-    $media_url = null, 
-    $inline_markup = null, 
+    $chat_id,
+    $text_content,
+    $media_url = null,
+    $inline_markup = null,
     $reply_keyboard_markup = null
 ) {
     $success = true;
@@ -1213,7 +1636,7 @@ if ($user_role === 'admin' && isset($update['callback_query'])) {
     $admin_id = $callback_query['from']['id'];
     $callback_query_id = $callback_query['id'];
     $message_id = $callback_query['message']['message_id'];
-    
+
     if (!preg_match('/^admin_view_banned_users_page_/', $callback_data)) {
         setUserState($conn, $admin_id, 'none');
     }
@@ -1372,6 +1795,21 @@ if ($callback_data === 'menu_main') {
     ];
     editTelegramMessage($admin_id, $message_id, $text, 'HTML', $markup);
 }
+
+    elseif ($callback_data === 'menu_verify') {
+        $verify_menu = getVerifyMenu();
+        editTelegramMessage($admin_id, $message_id, $verify_menu['text'], 'HTML', $verify_menu['markup']);
+    }
+
+    elseif (strpos($callback_data, 'verify_mode_') === 0) {
+        $mode = substr($callback_data, strlen('verify_mode_'));
+        if (!in_array($mode, ['off', 'button', 'math', 'image'], true)) {
+            $mode = 'off';
+        }
+        updateConfigValue('verify', $mode);
+        $verify_menu = getVerifyMenu();
+        editTelegramMessage($admin_id, $message_id, $verify_menu['text'], 'HTML', $verify_menu['markup']);
+    }
 
     elseif ($callback_data === 'preview_start_message') {
         $start_message = getConfigValue('STARTMESSAGE') ?? "【未设置启动消息】";
@@ -1925,6 +2363,42 @@ elseif ($callback_data === 'menu_user_management') {
         editTelegramMessage($admin_id, $message_id, $text, 'HTML', $markup);
     }
     
+    elseif ($callback_data === 'reply_target_change') {
+        clearReplyTarget($admin_id);
+        $picker = getReplyTargetPicker($conn, 1);
+        editTelegramMessage($admin_id, $message_id, $picker['text'], 'HTML', $picker['markup']);
+    }
+    elseif (preg_match('/^reply_target_list_page_(\d+)$/', $callback_data, $matches)) {
+        $picker = getReplyTargetPicker($conn, (int)$matches[1]);
+        editTelegramMessage($admin_id, $message_id, $picker['text'], 'HTML', $picker['markup']);
+    }
+    elseif (preg_match('/^reply_target_select_(\d+)$/', $callback_data, $matches)) {
+        $target_id = (int)$matches[1];
+        $target_user = getChatTargetUser($conn, $target_id);
+
+        if (!$target_user) {
+            $text = "<tg-emoji emoji-id=\"5814312157348635086\">🤖</tg-emoji> 该用户不存在或不可回复。";
+            $markup = null;
+        } else {
+            setReplyTarget($admin_id, $target_id);
+            $target_name = htmlspecialchars(getChatTargetDisplayName($target_user), ENT_QUOTES, 'UTF-8');
+            $text = "<tg-emoji emoji-id=\"6255755621950294895\">⭐</tg-emoji> <b>已选择聊天对象</b>\n\n";
+            $text .= "对象：{$target_name} (<code>{$target_id}</code>)\n";
+            $text .= "10 分钟内直接发送消息即可回复给对方。";
+            $markup = [
+                'inline_keyboard' => [[
+                    [
+                        'text' => '更换聊天对象',
+                        'callback_data' => 'reply_target_change',
+                        'icon_custom_emoji_id' => '5814288672467460198'
+                    ]
+                ]]
+            ];
+        }
+
+        editTelegramMessage($admin_id, $message_id, $text, 'HTML', $markup);
+    }
+
     // --- 用户封禁---
 elseif (preg_match('/^ban_(\d+)$/', $callback_data, $matches)) {
         $target_user_id = (int)$matches[1];
@@ -1943,7 +2417,50 @@ elseif (preg_match('/^ban_(\d+)$/', $callback_data, $matches)) {
 }
 
 elseif (isset($update['callback_query'])) {
-    answerCallbackQuery($update['callback_query']['id']);
+    $callback = $update['callback_query'];
+    $callback_data = $callback['data'] ?? '';
+    $callback_id = $callback['id'];
+    $callback_user_id = $callback['from']['id'] ?? null;
+    $callback_username = $callback['from']['username'] ?? null;
+    $callback_first_name = $callback['from']['first_name'] ?? 'Guest';
+    $callback_last_name = $callback['from']['last_name'] ?? null;
+    $callback_chat_id = $callback['message']['chat']['id'] ?? $callback_user_id;
+    $callback_message_id = $callback['message']['message_id'] ?? null;
+    $callback_state = getUserState($conn, $callback_user_id);
+
+    if ($callback_data === 'verify_button') {
+        if (getVerifyMode() !== 'button' || $callback_state !== 'verify_button') {
+            answerCallbackQuery($callback_id, '验证已失效，请重新发送 /start', true);
+        } else {
+            answerCallbackQuery($callback_id, '验证通过');
+            completeVerification($conn, $callback_chat_id, $callback_user_id, $callback_username, $callback_first_name, $callback_last_name, $callback_message_id);
+        }
+    } elseif ($callback_data === 'verify_math_refresh') {
+        if (getVerifyMode() !== 'math') {
+            answerCallbackQuery($callback_id, '验证已关闭', true);
+        } else {
+            answerCallbackQuery($callback_id, '已换一题');
+            sendMathCaptcha($conn, $callback_chat_id, $callback_user_id, $callback_message_id);
+        }
+    } elseif (strpos($callback_data, 'verify_math_') === 0) {
+        $answer = substr($callback_data, strlen('verify_math_'));
+        if (getVerifyMode() !== 'math' || $callback_state !== 'verify_math_' . $answer) {
+            answerCallbackQuery($callback_id, '答案错误或验证已失效，请重新发送 /start', true);
+        } else {
+            answerCallbackQuery($callback_id, '验证通过');
+            completeVerification($conn, $callback_chat_id, $callback_user_id, $callback_username, $callback_first_name, $callback_last_name, $callback_message_id);
+        }
+    } elseif ($callback_data === 'verify_image_refresh') {
+        if (getVerifyMode() !== 'image') {
+            answerCallbackQuery($callback_id, '验证已关闭', true);
+        } else {
+            answerCallbackQuery($callback_id, '已换一张');
+            sendImageCaptcha($conn, $callback_chat_id, $callback_user_id);
+        }
+    } else {
+        answerCallbackQuery($callback_id);
+    }
+
     if (isset($conn) && $conn) $conn->close();
     exit();
 }
@@ -1977,8 +2494,8 @@ if ($user_id) {
     }
 }
 
-    $current_state = $user_role === 'admin' ? getUserState($conn, $user_id) : 'none';
-
+    $current_state = $user_id ? getUserState($conn, $user_id) : 'none';
+    
 
 if ($user_role === 'admin' && $current_state !== 'none' && strtolower(trim($text)) !== '/start') {
     if (in_array($current_state, ['awaiting_start_text', 'awaiting_start_buttons', 'awaiting_start_media'])) {
@@ -2159,59 +2676,61 @@ if (isset($message['reply_to_message'])) {
         }
 
         if (isset($conn) && $conn) $conn->close();
-        exit(); 
+        exit();
     }
 }
-        // --- /start ---
-if (strtolower(trim($text)) === '/start') {
-    if ($user_id) setUserState($conn, $user_id, 'none');
-    
-    $reply_keyboard_markup = parseJianpanFile();
-    $inline_keyboard_markup = parseAnnniuFile();
-    $start_img_url = getConfigValue('STARTIMG');
-    $start_message = getConfigValue('STARTMESSAGE') ?? "";
-    
-    // 替换变量
-    $user_info = ['id' => $user_id, 'username' => $username, 'first_name' => $first_name, 'last_name' => $last_name];
-    $start_message = replaceUserVariables($start_message, $user_info);
 
-    $ads_value = getConfigValue('ADS'); 
-    
-    if ($ads_value && getBotCostStatus($conn) === 'free') {
-        $start_message .= "\n\n" . $ads_value; 
-    }
+if ($user_role === 'admin' && !isset($message['reply_to_message'])) {
+    $reply_target = getReplyTargetInfo($conn, $user_id);
+    $command_text = $text !== '' ? $text : ($message['caption'] ?? '');
 
-    // 发送给启动用户的响应
-    sendResponse($chat_id, $start_message, $start_img_url, $inline_keyboard_markup, $reply_keyboard_markup);
-
-    // 管理员
-    if ($user_role === 'admin') {
-        $admin_menu = getAdminMainMenu($conn);
-        sendTelegramMessage($chat_id, $admin_menu['text'], null, $admin_menu['markup']);
-    } 
-    // 普通用户启动，通知所有管理员
-    elseif ($user_role === 'user') {
-        $username_display = $username ? "@{$username}" : trim($first_name . " " . $last_name);
-        $admin_notification = "<tg-emoji emoji-id=\"5922612721244704425\">👀</tg-emoji><b>新用户启动通知</b>\n" .
-                              "<tg-emoji emoji-id=\"5920344347152224466\">👤</tg-emoji>用户: {$username_display}\n" .
-                              "<tg-emoji emoji-id=\"5846008814129649022\">🆔</tg-emoji>ID: <code>{$user_id}</code>\n\n" .
-                              "<tg-emoji emoji-id=\"5877468380125990242\">💬</tg-emoji><i>请回复此条消息来回复客户。</i>";
-        
-        $admin_ids = getAllAdmins($conn); 
-        $keyboard = [
+    if ($reply_target && strpos(ltrim($command_text), '/') !== 0) {
+        $target_id = (int)$reply_target['target_id'];
+        $target_user = getChatTargetUser($conn, $target_id);
+        $target_name = $target_user ? htmlspecialchars(getChatTargetDisplayName($target_user), ENT_QUOTES, 'UTF-8') : '用户';
+        $remaining = max(0, (int)$reply_target['expires_at'] - time());
+        $markup = [
             'inline_keyboard' => [[
                 [
-                    'text' => '永久封禁该用户', 
-                    'callback_data' => "ban_{$user_id}",
-                    'icon_custom_emoji_id' => '5922712343011135025' 
+                    'text' => '更换聊天对象',
+                    'callback_data' => 'reply_target_change',
+                    'icon_custom_emoji_id' => '5814288672467460198'
                 ]
             ]]
         ];
 
-        foreach ($admin_ids as $admin_id) {
-            if ((int)$admin_id !== (int)$user_id) {
-                sendTelegramMessage($admin_id, $admin_notification, 'HTML', $keyboard);
-            }
+        if (copyTelegramMessage($target_id, $chat_id, $message['message_id'])) {
+            $success_msg = "<tg-emoji emoji-id=\"6246584367829753351\">✈️</tg-emoji> <b>发送成功</b>\n";
+            $success_msg .= "对象：{$target_name} (<code>{$target_id}</code>)\n";
+            $success_msg .= "缓存剩余：<code>{$remaining}</code> 秒";
+            sendTelegramMessage($chat_id, $success_msg, 'HTML', $markup);
+        } else {
+            $fail_msg = "<tg-emoji emoji-id=\"5778527486270770928\">❌</tg-emoji> <b>发送失败</b>\n";
+            $fail_msg .= "原因：用户可能已屏蔽机器人或 ID 无效。";
+            sendTelegramMessage($chat_id, $fail_msg, 'HTML', $markup);
+        }
+
+        if (isset($conn) && $conn) $conn->close();
+        exit();
+    }
+}
+
+        // --- /start ---
+if (strtolower(trim($text)) === '/start') {
+    if ($user_role === 'admin') {
+        setUserState($conn, $user_id, 'none');
+        sendStartContent($conn, $chat_id, $user_id, $username, $first_name, $last_name);
+        $admin_menu = getAdminMainMenu($conn);
+        sendTelegramMessage($chat_id, $admin_menu['text'], null, $admin_menu['markup']);
+    } else {
+        $verify_mode = getVerifyMode();
+        $state = getUserState($conn, $user_id);
+
+        if ($verify_mode === 'off' || $state === 'verified') {
+            setUserState($conn, $user_id, 'verified');
+            sendUserStartFlow($conn, $chat_id, $user_id, $username, $first_name, $last_name);
+        } else {
+            sendVerifyChallenge($conn, $chat_id, $user_id);
         }
     }
 }
@@ -2346,6 +2865,28 @@ elseif ($user_role === 'admin' && (
     if (isset($conn) && $conn) $conn->close();
     exit();
 }
+elseif ($user_role === 'user' && strpos($current_state, 'verify_image_') === 0) {
+    if (getVerifyMode() !== 'image') {
+        setUserState($conn, $user_id, 'verified');
+        sendTelegramMessage($chat_id, "验证已关闭，请发送 /start 继续使用。", 'HTML');
+    } else {
+        $expected_code = substr($current_state, strlen('verify_image_'));
+        if (hash_equals($expected_code, trim($text))) {
+            completeVerification($conn, $chat_id, $user_id, $username, $first_name, $last_name);
+        } else {
+            sendTelegramMessage($chat_id, "验证码错误，请重新输入，或发送 /start 重新获取验证码。", 'HTML');
+        }
+    }
+
+    if (isset($conn) && $conn) $conn->close();
+    exit();
+}
+elseif ($user_role === 'user' && getVerifyMode() !== 'off' && $current_state !== 'verified') {
+    sendTelegramMessage($chat_id, "<tg-emoji emoji-id=\"5814312157348635086\">🤖</tg-emoji> 请先完成启动验证：发送 /start 获取验证消息。", 'HTML');
+
+    if (isset($conn) && $conn) $conn->close();
+    exit();
+}
 // 验证角色
 elseif ($user_role === 'admin' || $user_role === 'user') {
 
@@ -2378,15 +2919,24 @@ elseif ($user_role === 'admin' || $user_role === 'user') {
     }
     
 if ($user_role === 'user' && $user_id && isUserRegistered($conn, $user_id)) {
-        $admin_ids = getAllAdmins($conn);
-        if (!empty($admin_ids)) {
-            $metadata_message = "<tg-emoji emoji-id=\"5954175920506933873\">👤</tg-emoji>回复目标\n上一条消息是客户的原消息.\n<tg-emoji emoji-id=\"5877468380125990242\">💬</tg-emoji>请回复此条消息来回复客户.\n客户 ID: {$user_id}"; 
-            foreach ($admin_ids as $admin_id) {
-                forwardTelegramMessage($admin_id, $chat_id, $message['message_id']);
-                sendTelegramMessage($admin_id, $metadata_message, 'HTML');
-            }
+    $admin_ids = getAllAdmins($conn);
+    if (!empty($admin_ids)) {
+        $metadata_message = "<tg-emoji emoji-id=\"5954175920506933873\">👤</tg-emoji>回复目标\n上一条消息是客户的原消息.\n<tg-emoji emoji-id=\"5877468380125990242\">💬</tg-emoji>请回复此条消息来回复客户.\n客户 ID: {$user_id}";
+        $target_markup = [
+            'inline_keyboard' => [[
+                [
+                    'text' => '选择此用户回复',
+                    'callback_data' => 'reply_target_select_' . $user_id,
+                    'icon_custom_emoji_id' => '6190502329851056432'
+                ]
+            ]]
+        ];
+        foreach ($admin_ids as $admin_id) {
+            forwardTelegramMessage($admin_id, $chat_id, $message['message_id']);
+            sendTelegramMessage($admin_id, $metadata_message, 'HTML', $target_markup);
         }
     }
+}
 }
     
     if (isset($conn) && $conn) $conn->close();
